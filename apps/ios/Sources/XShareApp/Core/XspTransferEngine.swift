@@ -223,7 +223,7 @@ public final class XspTransferEngine: ObservableObject {
         }
     }
 
-    private static func makeTlsParameters(identity: sec_identity_t?, useQuic: Bool) -> NWParameters {
+    nonisolated private static func makeTlsParameters(identity: sec_identity_t?, useQuic: Bool) -> NWParameters {
         if useQuic {
             let opts = NWProtocolQUIC.Options(alpn: [XspConstants.alpn])
             opts.direction = .bidirectional
@@ -352,16 +352,17 @@ public final class XspTransferEngine: ObservableObject {
                     }
 
                     sentTotal += UInt64(data.count)
+                    let sentSnapshot = sentTotal
                     let elapsed = max(0.001, Date().timeIntervalSince(start))
-                    let speed = Double(sentTotal) / elapsed
-                    let eta = speed > 1 ? Double(totalBytes &- sentTotal) / speed : nil
+                    let speed = Double(sentSnapshot) / elapsed
+                    let eta = speed > 1 ? Double(totalBytes &- sentSnapshot) / speed : nil
                     await MainActor.run {
                         self.activeTransfers["\(tidHex):\(peer.deviceIdHex)"] = TransferProgressItem(
                             id: "\(tidHex):\(peer.deviceIdHex)",
                             transferIdHex: tidHex,
                             peerName: peer.deviceName,
                             fileName: meta.relativePath,
-                            bytesTransferred: sentTotal,
+                            bytesTransferred: sentSnapshot,
                             totalBytes: totalBytes,
                             speedBytesPerSec: speed,
                             etaSeconds: eta,
@@ -514,15 +515,16 @@ public final class XspTransferEngine: ObservableObject {
                             }
                         }
                         receivedBytes += UInt64(chunk.data.count)
+                        let receivedSnapshot = receivedBytes
                         let elapsed = max(0.001, Date().timeIntervalSince(started))
-                        let speed = Double(receivedBytes) / elapsed
-                        let eta = speed > 1 ? Double(offer.totalBytes &- receivedBytes) / speed : nil
+                        let speed = Double(receivedSnapshot) / elapsed
+                        let eta = speed > 1 ? Double(offer.totalBytes &- receivedSnapshot) / speed : nil
                         let fname = destMap[chunk.fileId]?.0.relativePath ?? "file"
                         await MainActor.run {
                             self.activeTransfers["\(tidHex):\(peerIdHex)"] = TransferProgressItem(
                                 id: "\(tidHex):\(peerIdHex)", transferIdHex: tidHex,
                                 peerName: offer.senderName, fileName: fname,
-                                bytesTransferred: receivedBytes, totalBytes: offer.totalBytes,
+                                bytesTransferred: receivedSnapshot, totalBytes: offer.totalBytes,
                                 speedBytesPerSec: speed, etaSeconds: eta, state: "Receiving"
                             )
                         }
@@ -623,9 +625,9 @@ public final class XspTransferEngine: ObservableObject {
         )
     }
 
-    private static func nowMs() -> UInt64 { UInt64(Date().timeIntervalSince1970 * 1000) }
+    nonisolated private static func nowMs() -> UInt64 { UInt64(Date().timeIntervalSince1970 * 1000) }
 
-    private static func buildManifest(from urls: [URL]) throws -> [(URL, FileOfferEntry)] {
+    nonisolated private static func buildManifest(from urls: [URL]) throws -> [(URL, FileOfferEntry)] {
         var result: [(URL, FileOfferEntry)] = []
         var nextId: UInt32 = 0
         for root in urls {
@@ -665,7 +667,7 @@ public final class XspTransferEngine: ObservableObject {
         return result
     }
 
-    private static func sha256Streaming(_ url: URL) throws -> Data {
+    nonisolated private static func sha256Streaming(_ url: URL) throws -> Data {
         let fh = try FileHandle(forReadingFrom: url)
         defer { try? fh.close() }
         var hasher = SHA256()
@@ -675,21 +677,29 @@ public final class XspTransferEngine: ObservableObject {
         return Data(hasher.finalize())
     }
 
-    private static func waitReady(_ conn: NWConnection) async throws {
+    private final class OnceFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var fired = false
+        func claim() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if fired { return false }
+            fired = true
+            return true
+        }
+    }
+
+    nonisolated private static func waitReady(_ conn: NWConnection) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            var resumed = false
+            let once = OnceFlag()
             conn.stateUpdateHandler = { state in
-                guard !resumed else { return }
                 switch state {
                 case .ready:
-                    resumed = true
-                    cont.resume()
+                    if once.claim() { cont.resume() }
                 case .failed(let err):
-                    resumed = true
-                    cont.resume(throwing: err)
+                    if once.claim() { cont.resume(throwing: err) }
                 case .cancelled:
-                    resumed = true
-                    cont.resume(throwing: CancellationError())
+                    if once.claim() { cont.resume(throwing: CancellationError()) }
                 default:
                     break
                 }
@@ -697,7 +707,7 @@ public final class XspTransferEngine: ObservableObject {
         }
     }
 
-    private static func sendFrame(_ conn: NWConnection, frame: XspFrame) async throws {
+    nonisolated private static func sendFrame(_ conn: NWConnection, frame: XspFrame) async throws {
         let data = try frame.encode()
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             conn.send(content: data, completion: .contentProcessed { err in
@@ -707,14 +717,14 @@ public final class XspTransferEngine: ObservableObject {
         }
     }
 
-    private static func readFrame(_ conn: NWConnection) async throws -> XspFrame {
+    nonisolated private static func readFrame(_ conn: NWConnection) async throws -> XspFrame {
         let hdrData = try await readExact(conn, count: XspConstants.headerSize)
         let hdr = try XspHeader.decode(hdrData)
         let body = hdr.payloadLen == 0 ? Data() : try await readExact(conn, count: Int(hdr.payloadLen))
         return XspFrame(header: hdr, payload: body)
     }
 
-    private static func readExact(_ conn: NWConnection, count: Int) async throws -> Data {
+    nonisolated private static func readExact(_ conn: NWConnection, count: Int) async throws -> Data {
         var acc = Data(capacity: count)
         while acc.count < count {
             let need = count - acc.count
