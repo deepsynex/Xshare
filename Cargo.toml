@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "core/protocol",
+    "core/security",
+    "core/discovery",
+    "core/transport",
+    "core/file-transfer",
+    "core/engine",
+    "bindings/c-abi",
+    "bindings/android",
+    "server/optional-relay",
+    "tests/integration",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["XShare Engineering Team"]
+
+[workspace.dependencies]
+bytes = "1.7"
+tokio = { version = "1.40", features = ["full"] }
+thiserror = "1.0"
+sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+rand = "0.8"
+quinn = "0.11"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio-rustls = "0.26"
+rcgen = "0.13"
+socket2 = { version = "0.5", features = ["all"] }
+tracing = "0.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+jni = "0.21"
+
+xsp-protocol = { path = "core/protocol" }
+xsp-security = { path = "core/security" }
+xsp-discovery = { path = "core/discovery" }
+xsp-transport = { path = "core/transport" }
+xsp-file-transfer = { path = "core/file-transfer" }
+xsp-engine = { path = "core/engine" }

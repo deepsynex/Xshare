@@ -1,0 +1,15 @@
+[package]
+name = "xsp-file-transfer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+xsp-protocol.workspace = true
+xsp-security.workspace = true

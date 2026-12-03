@@ -1,0 +1,5 @@
+module CXShareCore {
+    header "../../../c-abi/include/xshare_core.h"
+    link "xshare_c_abi"
+    export *
+}

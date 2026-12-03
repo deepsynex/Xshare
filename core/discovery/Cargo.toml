@@ -1,0 +1,16 @@
+[package]
+name = "xsp-discovery"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+serde.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+rand.workspace = true
+xsp-protocol.workspace = true
+xsp-security.workspace = true

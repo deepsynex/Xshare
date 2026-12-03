@@ -1,0 +1,19 @@
+<Application
+    x:Class="XShare.Windows.App.App"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    RequestedTheme="Dark">
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
+            </ResourceDictionary.MergedDictionaries>
+            <SolidColorBrush x:Key="XShareBgBrush" Color="#0A0D16" />
+            <SolidColorBrush x:Key="XShareCardBrush" Color="#131826" />
+            <LinearGradientBrush x:Key="XShareAccentGradient" StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#3B82F6" Offset="0.0" />
+                <GradientStop Color="#8B5CF6" Offset="1.0" />
+            </LinearGradientBrush>
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>

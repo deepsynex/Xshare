@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>XShare</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>XShare uses your local Wi-Fi network to discover and transfer files directly with nearby devices without internet.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_xshare._tcp</string>
+        <string>_xshare._udp</string>
+    </array>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>XShare uses Bluetooth Low Energy to discover nearby devices and establish direct Wi-Fi connections.</string>
+</dict>
+</plist>

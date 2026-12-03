@@ -1,0 +1,36 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# .NET / Windows
+**/bin/
+**/obj/
+**/.vs/
+**/.nuget-empty/
+*.user
+*.suo
+
+# Android / Gradle
+apps/android/.gradle/
+apps/android/.idea/
+apps/android/**/build/
+apps/android/local.properties
+*.apk
+*.aab
+*.iml
+
+# Apple / Xcode
+.build/
+DerivedData/
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+
+# Runtime identity & test artifacts
+**/identity.json
+**/trusted_peers.json
+**/*.xsharepart
+**/*.xsharestate
+**/*.pfx
+downloads/
+.DS_Store
+Thumbs.db

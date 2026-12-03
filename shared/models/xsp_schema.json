@@ -1,0 +1,76 @@
+{
+  "protocol_name": "XSP",
+  "protocol_version": "1.0",
+  "wire_version_hex": "0x0100",
+  "magic": "XSP1",
+  "header_size_bytes": 72,
+  "max_payload_bytes": 16777216,
+  "default_chunk_size_bytes": 524288,
+  "default_ports": {
+    "discovery_udp": 48554,
+    "quic_udp": 48555,
+    "tls_tcp": 48556,
+    "relay_tls": 48557
+  },
+  "ble": {
+    "service_uuid": "78535031-5853-4841-5245-303030303031",
+    "identity_char_uuid": "78535031-5853-4841-5245-303030303001",
+    "bootstrap_char_uuid": "78535031-5853-4841-5245-303030303002",
+    "service_data_magic": "XS",
+    "service_data_len": 20
+  },
+  "os_types": {
+    "0": "Unknown",
+    "1": "Android",
+    "2": "Windows",
+    "3": "MacOS",
+    "4": "IOS",
+    "5": "Linux"
+  },
+  "transport_flags": {
+    "QUIC_LAN": 1,
+    "TCP_TLS": 2,
+    "BLE": 4,
+    "WIFI_DIRECT": 8,
+    "WIFI_AWARE": 16,
+    "RELAY": 32
+  },
+  "message_types": {
+    "0x0001": "DiscoveryAnnounce",
+    "0x0002": "DiscoveryQuery",
+    "0x0003": "Hello",
+    "0x0004": "HelloAck",
+    "0x0005": "PairRequest",
+    "0x0006": "PairVerify",
+    "0x0007": "PairComplete",
+    "0x0010": "TransferOffer",
+    "0x0011": "TransferAccept",
+    "0x0012": "TransferReject",
+    "0x0013": "FileMetadata",
+    "0x0020": "DataChunk",
+    "0x0021": "ChunkAck",
+    "0x0022": "FileComplete",
+    "0x0023": "FileVerified",
+    "0x0030": "TransferPause",
+    "0x0031": "TransferResume",
+    "0x0032": "TransferCancel",
+    "0x0033": "TransferComplete",
+    "0x0040": "Ping",
+    "0x0041": "Pong",
+    "0x00FF": "Error"
+  },
+  "error_codes": {
+    "1000": "InvalidMagicOrVersion",
+    "1001": "PayloadTooLarge",
+    "1002": "MalformedFrame",
+    "1003": "ReplayDetected",
+    "1004": "ClockSkewExceeded",
+    "1005": "IdentityMismatch",
+    "1006": "TransferExpired",
+    "1007": "InvalidRelativePath",
+    "1008": "HashMismatch",
+    "1009": "UserRejected",
+    "1010": "DiskIoError",
+    "1011": "SessionCancelled"
+  }
+}
