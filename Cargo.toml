@@ -17,14 +17,12 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-authors = ["XShare Engineering Team"]
 
 [workspace.dependencies]
 bytes = "1.7"
 tokio = { version = "1.40", features = ["full"] }
 thiserror = "1.0"
 sha2 = "0.10"
-hmac = "0.12"
 hkdf = "0.12"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }

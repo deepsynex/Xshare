@@ -261,7 +261,7 @@ async fn send_single_chunk(
         XspPayload::DataChunk(DataChunkPayload {
             transfer_id,
             file_id: src.file_id,
-            chunk_index,
+            chunk_index: chunk_idx,
             offset,
             chunk_sha256,
             data: data.clone(),
@@ -311,7 +311,7 @@ async fn process_data_chunk(
     chunk: DataChunkPayload,
 ) -> Result<XspFrame, EngineError> {
     let mut guard = state.lock().await;
-    let (part_path, state_path, already_set) = {
+    let (part_path, _state_path, already_set) = {
         let Some((bm, part, st)) = guard.bitmaps.get(&chunk.file_id) else {
             return Err(EngineError::Protocol(xsp_protocol::ProtocolError::MalformedFrame("unknown file_id")));
         };

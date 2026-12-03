@@ -1,0 +1,2 @@
+-keep class com.xshare.app.nativebridge.** { *; }
+-keepclassmembers class com.xshare.app.nativebridge.** { *; }

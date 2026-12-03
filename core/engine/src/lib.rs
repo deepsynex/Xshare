@@ -16,7 +16,7 @@ use xsp_discovery::udp_beacon::LocalNodeConfig;
 use xsp_discovery::{DiscoveredPeer, PeerRegistry, TransportEndpoint, TransportKind, UdpDiscoveryService};
 use xsp_file_transfer::build_offer_entries;
 use xsp_protocol::{
-    FileOfferEntry, HelloPayload, OsType, TransferOfferPayload, TransferRejectPayload, XspFrame,
+    FileOfferEntry, HelloPayload, OsType, TransferRejectPayload, XspFrame,
     XspPayload, FLAG_ACK_REQUESTED, TRANSPORT_QUIC_LAN, TRANSPORT_TCP_TLS, XSP_DEFAULT_CHUNK_SIZE,
     XSP_VERSION_1_0,
 };
@@ -35,6 +35,8 @@ pub enum EngineError {
     Transport(#[from] xsp_transport::TransportError),
     #[error("File transfer error: {0}")]
     FileTransfer(#[from] xsp_file_transfer::FileTransferError),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("Transfer offer rejected: {0}")]
     Rejected(String),
     #[error("Transfer offer expired")]

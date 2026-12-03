@@ -92,7 +92,7 @@ pub enum MessageType {
 impl TryFrom<u16> for MessageType {
     type Error = ProtocolError;
 
-    fn try_from(value: u16) -> Result<Self, Self::Error> {
+    fn try_from(value: u16) -> Result<Self, ProtocolError> {
         match value {
             0x0001 => Ok(Self::DiscoveryAnnounce),
             0x0002 => Ok(Self::DiscoveryQuery),
