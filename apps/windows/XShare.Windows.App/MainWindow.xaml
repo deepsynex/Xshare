@@ -6,78 +6,257 @@
 
     <Grid Background="{StaticResource XShareBgBrush}" AllowDrop="True" DragOver="Root_DragOver" Drop="Root_Drop">
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="220" />
+            <ColumnDefinition Width="240" />
             <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
 
         <!-- Sidebar Navigation -->
-        <StackPanel Grid.Column="0" Background="{StaticResource XShareCardBrush}" Padding="16" Spacing="8">
-            <Border CornerRadius="14" Padding="14" Background="{StaticResource XShareAccentGradient}" Margin="0,0,0,12">
-                <StackPanel Spacing="2">
-                    <TextBlock Text="XShare" FontSize="22" FontWeight="Bold" Foreground="White" />
-                    <TextBlock x:Name="DeviceStatusText" Text="Ready" FontSize="12" Foreground="#E2E8F0" />
+        <Grid Grid.Column="0" Background="{StaticResource XShareCardBrush}" Padding="16">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <Border Grid.Row="0" CornerRadius="16" Padding="16" Background="{StaticResource XShareAccentGradient}" Margin="0,0,0,16">
+                <StackPanel Spacing="4">
+                    <TextBlock Text="XShare" FontSize="24" FontWeight="Bold" Foreground="White" />
+                    <TextBlock Text="Universal Sharing" FontSize="12" Foreground="#E2E8F0" />
+                    <TextBlock x:Name="DeviceStatusText" Text="Starting..." FontSize="12" Foreground="#F8FAFC" TextWrapping="Wrap" Margin="0,4,0,0" />
                 </StackPanel>
             </Border>
-            <Button Content="Home Dashboard" HorizontalAlignment="Stretch" Click="NavHome_Click" />
-            <Button Content="Device Discovery" HorizontalAlignment="Stretch" Click="NavDiscover_Click" />
-            <Button Content="Send Files" HorizontalAlignment="Stretch" Click="NavSend_Click" />
-            <Button Content="Transfer Dashboard" HorizontalAlignment="Stretch" Click="NavTransfers_Click" />
-            <Button Content="Transfer History" HorizontalAlignment="Stretch" Click="NavHistory_Click" />
-            <Button Content="Settings" HorizontalAlignment="Stretch" Click="NavSettings_Click" />
-        </StackPanel>
 
-        <!-- Main Workspace -->
-        <ScrollViewer Grid.Column="1" Padding="24">
-            <StackPanel Spacing="18">
-                <TextBlock x:Name="SectionTitle" Text="Home Dashboard" FontSize="26" FontWeight="SemiBold" />
-
-                <!-- Actions & Drag/Drop Banner -->
-                <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="18">
-                    <StackPanel Spacing="12">
-                        <TextBlock x:Name="BannerText" Text="Listening for Android, iPhone, Mac &amp; Windows peers over QUIC, TLS 1.3 &amp; BLE..." Foreground="#94A3B8" />
-                        <StackPanel Orientation="Horizontal" Spacing="10">
-                            <Button Content="Pick Files" Click="PickFiles_Click" />
-                            <Button Content="Pick Folder" Click="PickFolder_Click" />
-                            <Button Content="Refresh Discovery" Click="Refresh_Click" />
-                            <Button x:Name="SendSelectedBtn" Content="Send to Selected Peers" Click="SendSelected_Click" />
-                        </StackPanel>
-                        <TextBlock x:Name="StagedSummary" Text="Drop files/folders anywhere in this window or use Pick Files." Foreground="#38BDF8" />
-                    </StackPanel>
-                </Border>
-
-                <!-- Nearby Devices List -->
-                <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="18">
-                    <StackPanel Spacing="10">
-                        <TextBlock Text="Nearby Devices (Select 1 or more)" FontSize="18" FontWeight="SemiBold" />
-                        <StackPanel Orientation="Horizontal" Spacing="8">
-                            <TextBox x:Name="PeerIpTextBox" Width="260" PlaceholderText="Or enter phone IP (e.g. 192.168.1.25)" />
-                            <Button Content="Add Device by IP" Click="AddPeerByIp_Click" />
-                        </StackPanel>
-                        <ListView x:Name="PeersListView" SelectionMode="Multiple" MaxHeight="220" />
-                    </StackPanel>
-                </Border>
-
-                <!-- Active Transfers / Speed & Progress -->
-                <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="18">
-                    <StackPanel Spacing="10">
-                        <TextBlock Text="Active Transfers &amp; Integrity Status" FontSize="18" FontWeight="SemiBold" />
-                        <ProgressBar x:Name="TransferProgressBar" Minimum="0" Maximum="100" Value="0" Height="10" />
-                        <TextBlock x:Name="TransferStatusText" Text="No active transfers" Foreground="#94A3B8" />
-                    </StackPanel>
-                </Border>
-
-                <!-- Settings & History Panel -->
-                <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="18">
-                    <StackPanel Spacing="10">
-                        <TextBlock Text="Receiver Settings &amp; History" FontSize="18" FontWeight="SemiBold" />
-                        <StackPanel Orientation="Horizontal" Spacing="12">
-                            <ToggleSwitch x:Name="DiscoverableToggle" Header="Discoverable" IsOn="True" Toggled="Discoverable_Toggled" />
-                            <ToggleSwitch x:Name="AutoAcceptToggle" Header="Auto-accept explicitly trusted devices" IsOn="False" Toggled="AutoAccept_Toggled" />
-                        </StackPanel>
-                        <ListView x:Name="HistoryListView" MaxHeight="180" />
-                    </StackPanel>
-                </Border>
+            <StackPanel Grid.Row="1" Spacing="8">
+                <Button x:Name="BtnNavHome" Content="Home Dashboard" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Padding="14,10" CornerRadius="10" Click="NavHome_Click" />
+                <Button x:Name="BtnNavDiscover" Content="Device Discovery" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Padding="14,10" CornerRadius="10" Click="NavDiscover_Click" />
+                <Button x:Name="BtnNavSend" Content="Send Files" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Padding="14,10" CornerRadius="10" Click="NavSend_Click" />
+                <Button x:Name="BtnNavReceive" Content="Receive Files" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Padding="14,10" CornerRadius="10" Click="NavReceive_Click" />
+                <Button x:Name="BtnNavTransfers" Content="Transfer Dashboard" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Padding="14,10" CornerRadius="10" Click="NavTransfers_Click" />
+                <Button x:Name="BtnNavHistory" Content="Transfer History" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Padding="14,10" CornerRadius="10" Click="NavHistory_Click" />
+                <Button x:Name="BtnNavSettings" Content="Settings" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Padding="14,10" CornerRadius="10" Click="NavSettings_Click" />
             </StackPanel>
-        </ScrollViewer>
+
+            <Border Grid.Row="2" Background="#1C2338" CornerRadius="12" Padding="12" Margin="0,12,0,0">
+                <StackPanel Spacing="2">
+                    <TextBlock Text="Protocol: XSP v1.0" FontSize="12" FontWeight="SemiBold" Foreground="#38BDF8" />
+                    <TextBlock Text="TLS 1.3 • QUIC • SHA-256" FontSize="11" Foreground="#94A3B8" />
+                </StackPanel>
+            </Border>
+        </Grid>
+
+        <!-- Main Screen Area -->
+        <Grid Grid.Column="1" Padding="28">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <StackPanel Grid.Row="0" Margin="0,0,0,20" Spacing="4">
+                <TextBlock x:Name="SectionTitle" Text="Home Dashboard" FontSize="28" FontWeight="Bold" Foreground="#F8FAFC" />
+                <TextBlock x:Name="BannerText" Text="Initializing XSP discovery engine..." FontSize="13" Foreground="#94A3B8" TextWrapping="Wrap" />
+            </StackPanel>
+
+            <ScrollViewer Grid.Row="1">
+                <Grid>
+                    <!-- 1. HOME DASHBOARD -->
+                    <StackPanel x:Name="HomeView" Spacing="18" Visibility="Visible">
+                        <Border CornerRadius="20" Padding="24" Background="{StaticResource XShareAccentGradient}">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Spacing="6">
+                                    <TextBlock x:Name="HomeDeviceNameText" Text="Windows PC" FontSize="22" FontWeight="Bold" Foreground="White" />
+                                    <TextBlock x:Name="HomeEndpointSummary" Text="Listening on LAN / QUIC / BLE..." FontSize="13" Foreground="#E2E8F0" />
+                                    <TextBlock x:Name="HomeWirelessCapsText" Text="Discoverable • Auto-accept disabled by default" FontSize="12" Foreground="#CBD5E1" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                    <Button Content="Send Files" Padding="18,10" CornerRadius="12" Click="NavSend_Click" />
+                                    <Button Content="Receive Files" Padding="18,10" CornerRadius="12" Click="NavReceive_Click" />
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+
+                        <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="20">
+                            <StackPanel Spacing="12">
+                                <Grid>
+                                    <TextBlock Text="Nearby Devices" FontSize="18" FontWeight="SemiBold" />
+                                    <Button Content="Refresh" HorizontalAlignment="Right" Click="Refresh_Click" />
+                                </Grid>
+                                <ListView x:Name="HomePeersList" MaxHeight="200" SelectionChanged="HomePeersList_SelectionChanged" />
+                                <TextBlock x:Name="HomePeersEmptyText" Text="No nearby devices detected yet. Open XShare on Android/macOS/iOS or add IP in Device Discovery." Foreground="#94A3B8" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="20">
+                            <StackPanel Spacing="8">
+                                <TextBlock Text="Recent Activity" FontSize="18" FontWeight="SemiBold" />
+                                <TextBlock x:Name="HomeLastActivityText" Text="No transfers yet in this session." Foreground="#94A3B8" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- 2. DEVICE DISCOVERY -->
+                    <StackPanel x:Name="DiscoveryView" Spacing="18" Visibility="Collapsed">
+                        <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="20">
+                            <StackPanel Spacing="12">
+                                <TextBlock Text="Wireless Transports &amp; Discovery" FontSize="18" FontWeight="SemiBold" />
+                                <StackPanel Orientation="Horizontal" Spacing="10">
+                                    <Button Content="Refresh Discovery" Click="Refresh_Click" />
+                                    <Button x:Name="WifiDirectToggleBtn" Content="Start Wi-Fi Direct Hotspot" Click="StartWifiDirect_Click" />
+                                </StackPanel>
+                                <TextBlock x:Name="DiscoveryTransportDetails" Text="UDP Multicast/Broadcast (:48554) • QUIC (:48555) • TCP+TLS (:48556)" Foreground="#94A3B8" TextWrapping="Wrap" />
+                                <TextBlock x:Name="WifiDirectCredsText" Text="" Foreground="#38BDF8" Visibility="Collapsed" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="20">
+                            <StackPanel Spacing="12">
+                                <TextBlock Text="Add Device Manually by IP" FontSize="18" FontWeight="SemiBold" />
+                                <TextBlock Text="Use this if your router isolates Wi-Fi and Ethernet broadcast traffic." FontSize="12" Foreground="#94A3B8" />
+                                <StackPanel Orientation="Horizontal" Spacing="10">
+                                    <TextBox x:Name="PeerIpTextBox" Width="280" PlaceholderText="Enter peer IP (e.g. 192.168.1.25)" />
+                                    <Button Content="Add Peer" Click="AddPeerByIp_Click" />
+                                </StackPanel>
+                                <TextBlock x:Name="DiscoveryActionFeedback" Text="" Foreground="#38BDF8" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="20">
+                            <StackPanel Spacing="10">
+                                <TextBlock Text="Discovered Nearby Devices" FontSize="18" FontWeight="SemiBold" />
+                                <ListView x:Name="DiscoveryPeersList" MaxHeight="260" />
+                                <Button Content="Trust Selected Device for Auto-Accept" Click="TrustSelectedPeer_Click" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- 3. SEND FILES -->
+                    <StackPanel x:Name="SendView" Spacing="18" Visibility="Collapsed">
+                        <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="20" BorderBrush="#3B82F6" BorderThickness="1">
+                            <StackPanel Spacing="12">
+                                <TextBlock Text="1. Select Files or Folders (or Drag &amp; Drop anywhere)" FontSize="18" FontWeight="SemiBold" />
+                                <StackPanel Orientation="Horizontal" Spacing="10">
+                                    <Button Content="Pick Files" Click="PickFiles_Click" />
+                                    <Button Content="Pick Folder" Click="PickFolder_Click" />
+                                    <Button Content="Clear Queue" Click="ClearStaged_Click" />
+                                </StackPanel>
+                                <TextBlock x:Name="StagedSummary" Text="No files staged yet." Foreground="#38BDF8" />
+                                <ListView x:Name="StagedFilesList" MaxHeight="160" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="20">
+                            <StackPanel Spacing="12">
+                                <TextBlock Text="2. Select One or Multiple Recipients" FontSize="18" FontWeight="SemiBold" />
+                                <ListView x:Name="PeersListView" SelectionMode="Multiple" MaxHeight="200" SelectionChanged="PeersListView_SelectionChanged" />
+                                <TextBlock x:Name="SendConfirmationText" Text="Select staged files and at least 1 recipient to send." Foreground="#94A3B8" />
+                                <Button x:Name="SendSelectedBtn" Content="Send to Selected Devices" Padding="20,12" CornerRadius="12" Background="{StaticResource XShareAccentGradient}" Foreground="White" Click="SendSelected_Click" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- 4. RECEIVE FILES -->
+                    <StackPanel x:Name="ReceiveView" Spacing="18" Visibility="Collapsed">
+                        <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="20">
+                            <StackPanel Spacing="8">
+                                <TextBlock Text="Incoming Transfer Listener" FontSize="18" FontWeight="SemiBold" />
+                                <TextBlock x:Name="ReceiveStatusSummary" Text="Listening for incoming XSP v1.0 connections..." Foreground="#38BDF8" />
+                                <TextBlock x:Name="ReceiveFolderSummary" Text="Saving accepted files to: Downloads\XShare" Foreground="#94A3B8" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border x:Name="PendingOfferCard" Background="#1C2338" CornerRadius="16" Padding="20" BorderBrush="#8B5CF6" BorderThickness="2" Visibility="Collapsed">
+                            <StackPanel Spacing="12">
+                                <TextBlock Text="Incoming Transfer Request" FontSize="20" FontWeight="Bold" Foreground="#F8FAFC" />
+                                <TextBlock x:Name="PendingOfferSenderText" Text="From: Unknown" FontSize="15" Foreground="#38BDF8" />
+                                <TextBlock x:Name="PendingOfferDetailsText" Text="" Foreground="#CBD5E1" TextWrapping="Wrap" />
+                                <StackPanel Orientation="Horizontal" Spacing="12">
+                                    <Button Content="Accept Transfer" Background="#10B981" Foreground="White" Padding="18,10" Click="AcceptPendingOffer_Click" />
+                                    <Button Content="Reject" Background="#EF4444" Foreground="White" Padding="18,10" Click="RejectPendingOffer_Click" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+
+                        <Border x:Name="NoPendingOfferCard" Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="20">
+                            <TextBlock Text="No pending transfer requests. When another device sends you files, sender details and Accept/Reject controls will appear here (and as a prompt)." Foreground="#94A3B8" TextWrapping="Wrap" />
+                        </Border>
+                    </StackPanel>
+
+                    <!-- 5. TRANSFER DASHBOARD -->
+                    <StackPanel x:Name="TransfersView" Spacing="18" Visibility="Collapsed">
+                        <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="20">
+                            <StackPanel Spacing="12">
+                                <TextBlock Text="Overall Transfer Progress" FontSize="18" FontWeight="SemiBold" />
+                                <ProgressBar x:Name="TransferProgressBar" Minimum="0" Maximum="100" Value="0" Height="12" />
+                                <TextBlock x:Name="TransferStatusText" Text="No active transfers" Foreground="#38BDF8" FontSize="14" />
+                                <TextBlock x:Name="TransferSpeedEtaText" Text="Speed: 0 B/s • ETA: --" Foreground="#94A3B8" />
+                                <StackPanel Orientation="Horizontal" Spacing="10">
+                                    <Button x:Name="PauseTransferBtn" Content="Pause" Click="PauseTransfer_Click" IsEnabled="False" />
+                                    <Button x:Name="ResumeTransferBtn" Content="Resume" Click="ResumeTransfer_Click" IsEnabled="False" />
+                                    <Button x:Name="CancelTransferBtn" Content="Cancel" Click="CancelTransfer_Click" IsEnabled="False" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="20">
+                            <StackPanel Spacing="10">
+                                <TextBlock Text="Per-Recipient &amp; File Status" FontSize="18" FontWeight="SemiBold" />
+                                <ListView x:Name="ActiveTransfersList" MaxHeight="260" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- 6. TRANSFER HISTORY -->
+                    <StackPanel x:Name="HistoryView" Spacing="18" Visibility="Collapsed">
+                        <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="20">
+                            <StackPanel Spacing="12">
+                                <Grid>
+                                    <TextBlock Text="Completed &amp; Past Transfers" FontSize="18" FontWeight="SemiBold" />
+                                    <Button Content="Open Downloads Folder" HorizontalAlignment="Right" Click="OpenDownloads_Click" />
+                                </Grid>
+                                <ListView x:Name="HistoryListView" MaxHeight="400" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- 7. SETTINGS -->
+                    <StackPanel x:Name="SettingsView" Spacing="18" Visibility="Collapsed">
+                        <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="20">
+                            <StackPanel Spacing="14">
+                                <TextBlock Text="Device Identity &amp; Visibility" FontSize="18" FontWeight="SemiBold" />
+                                <StackPanel Orientation="Horizontal" Spacing="10">
+                                    <TextBox x:Name="DeviceNameTextBox" Width="280" Header="Device Name" />
+                                    <Button Content="Save Name" VerticalAlignment="Bottom" Click="SaveDeviceName_Click" />
+                                </StackPanel>
+                                <ToggleSwitch x:Name="DiscoverableToggle" Header="Visible / Discoverable to Nearby Devices" IsOn="True" Toggled="Discoverable_Toggled" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="20">
+                            <StackPanel Spacing="14">
+                                <TextBlock Text="Security, Privacy &amp; Storage" FontSize="18" FontWeight="SemiBold" />
+                                <ToggleSwitch x:Name="AutoAcceptToggle" Header="Auto-accept files from explicitly trusted devices (off by default)" IsOn="False" Toggled="AutoAccept_Toggled" />
+                                <StackPanel Spacing="6">
+                                    <TextBlock Text="Download Folder" FontWeight="SemiBold" />
+                                    <TextBlock x:Name="DownloadFolderText" Text="Downloads\XShare" Foreground="#38BDF8" TextWrapping="Wrap" />
+                                    <Button Content="Change Download Location" Click="ChangeDownloadFolder_Click" />
+                                </StackPanel>
+                                <ToggleSwitch x:Name="PreferQuicToggle" Header="Prefer QUIC UDP (:48555) over TCP+TLS 1.3 (:48556)" IsOn="True" Toggled="PreferQuic_Toggled" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="20">
+                            <StackPanel Spacing="10">
+                                <TextBlock Text="Trusted Devices" FontSize="18" FontWeight="SemiBold" />
+                                <ListView x:Name="TrustedDevicesList" MaxHeight="160" />
+                                <Button Content="Remove Selected Trusted Device" Click="RemoveTrusted_Click" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </Grid>
+            </ScrollViewer>
+        </Grid>
     </Grid>
 </Window>
