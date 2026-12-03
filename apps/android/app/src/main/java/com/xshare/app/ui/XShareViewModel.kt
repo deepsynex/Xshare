@@ -63,6 +63,7 @@ data class HistoryItemUiModel(
 
 data class XShareUiState(
     val deviceName: String = Build.MODEL ?: "Android Device",
+    val localIp: String = "Checking Wi-Fi...",
     val discoveryActive: Boolean = false,
     val discoverable: Boolean = true,
     val autoAcceptTrusted: Boolean = false,
@@ -90,10 +91,15 @@ class XShareViewModel(app: Application) : AndroidViewModel(app), XShareEventList
         if (nativeHandle != 0L) return
         val ctx = getApplication<Application>()
         val dataDir = ctx.filesDir
-        val downloadsDir = File(
+        val publicDownloads = File(
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
             "XShare"
-        ).apply { mkdirs() }
+        )
+        val downloadsDir = if (publicDownloads.exists() || publicDownloads.mkdirs()) {
+            publicDownloads
+        } else {
+            File(ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "XShare").apply { mkdirs() }
+        }
 
         val configJson = JSONObject().apply {
             put("device_name", _state.value.deviceName)
@@ -140,8 +146,13 @@ class XShareViewModel(app: Application) : AndroidViewModel(app), XShareEventList
         }
 
         val wifiCaps = wifiManager.detectCapabilities()
+        val localIpv4 = wifiManager.getLocalIpv4()
+        val devIdHex = if (started) XShareNative.nativeGetDeviceIdHex(nativeHandle) else ""
+        val devIdBytes = devIdHex.chunked(2).mapNotNull { it.toIntOrNull(16)?.toByte() }.toByteArray()
+
         _state.update {
             it.copy(
+                localIp = localIpv4?.hostAddress ?: "No Wi-Fi IPv4",
                 discoveryActive = started,
                 wifiDirectAvailable = wifiCaps.wifiDirectSupported,
                 wifiAwareAvailable = wifiCaps.wifiAwareSupported,
@@ -151,16 +162,43 @@ class XShareViewModel(app: Application) : AndroidViewModel(app), XShareEventList
         }
         if (started) {
             wifiManager.startNsd(_state.value.deviceName, 48556)
-            bleManager.startScanning()
+            runCatching {
+                bleManager.startAdvertising(devIdBytes, 48555, localIpv4)
+                bleManager.startScanning()
+            }
         }
     }
 
     fun refreshDiscovery() {
+        val localIpv4 = wifiManager.getLocalIpv4()
+        val devIdHex = if (nativeHandle != 0L) XShareNative.nativeGetDeviceIdHex(nativeHandle) else ""
+        val devIdBytes = devIdHex.chunked(2).mapNotNull { it.toIntOrNull(16)?.toByte() }.toByteArray()
         wifiManager.stop()
         bleManager.stop()
         wifiManager.startNsd(_state.value.deviceName, 48556)
-        bleManager.startScanning()
-        _state.update { it.copy(statusBanner = "Refreshing nearby devices...") }
+        runCatching {
+            bleManager.startAdvertising(devIdBytes, 48555, localIpv4)
+            bleManager.startScanning()
+        }
+        _state.update {
+            it.copy(
+                localIp = localIpv4?.hostAddress ?: "No Wi-Fi IPv4",
+                statusBanner = "Refreshing nearby devices..."
+            )
+        }
+    }
+
+    fun addManualPeer(ipPortRaw: String) {
+        val trimmed = ipPortRaw.trim()
+        if (trimmed.isEmpty() || nativeHandle == 0L) return
+        val hasPort = trimmed.contains(":")
+        val endpoint = if (hasPort) trimmed else "$trimmed:48555"
+        val hostOnly = endpoint.substringBefore(":")
+        val idBytes = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(endpoint.toByteArray()).copyOf(16)
+        val idHex = idBytes.joinToString("") { "%02x".format(it) }
+        XShareNative.nativeInjectPeer(nativeHandle, idHex, "Windows PC ($hostOnly)", endpoint, true)
+        _state.update { it.copy(statusBanner = "Added direct peer $endpoint") }
     }
 
     fun togglePeerSelection(deviceIdHex: String) {
@@ -248,11 +286,19 @@ class XShareViewModel(app: Application) : AndroidViewModel(app), XShareEventList
                 val p = root.optJSONObject("peer") ?: return
                 val idBytes = p.optJSONArray("device_id") ?: return
                 val idHex = (0 until idBytes.length()).joinToString("") { "%02x".format(idBytes.optInt(it)) }
+                val osStr = p.optString("os_type", "")
+                val osInt = when (osStr) {
+                    "Android" -> 1
+                    "Windows" -> 2
+                    "MacOs" -> 3
+                    "Ios" -> 4
+                    else -> p.optInt("os_type", 0)
+                }
                 val uiPeer = PeerUiModel(
                     deviceIdHex = idHex,
                     name = p.optString("device_name", "Unknown"),
                     model = p.optString("device_model", ""),
-                    osType = p.optInt("os_type", 0),
+                    osType = osInt,
                     transportLabel = "Wi-Fi QUIC / TLS",
                     signalQuality = 95,
                     trusted = p.optBoolean("trusted", false)

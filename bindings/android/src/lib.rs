@@ -172,6 +172,21 @@ pub extern "system" fn Java_com_xshare_app_nativebridge_XShareNative_nativeInjec
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_xshare_app_nativebridge_XShareNative_nativeGetDeviceIdHex(
+    env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jni::sys::jstring {
+    if handle == 0 {
+        return std::ptr::null_mut();
+    }
+    let h = unsafe { &*(handle as *const AndroidHandle) };
+    env.new_string(h.engine.device_id_hex())
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_xshare_app_nativebridge_XShareNative_nativeDestroy(
     _env: JNIEnv,
     _cls: JClass,

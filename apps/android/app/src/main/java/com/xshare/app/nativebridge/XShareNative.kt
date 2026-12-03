@@ -31,5 +31,8 @@ object XShareNative {
     )
 
     @JvmStatic
+    external fun nativeGetDeviceIdHex(handle: Long): String
+
+    @JvmStatic
     external fun nativeDestroy(handle: Long)
 }

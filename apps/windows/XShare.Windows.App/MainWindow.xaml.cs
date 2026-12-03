@@ -67,8 +67,9 @@ public sealed partial class MainWindow : Window
 
             DispatcherQueue.TryEnqueue(() =>
             {
-                DeviceStatusText.Text = $"QUIC :{_engine.QuicPort} • TCP :{_engine.TcpPort}";
-                BannerText.Text = $"Device ID {_engine.Identity.DeviceIdHex[..12]}... • BLE Peripheral={_wireless.BlePeripheralSupported}";
+                string ips = string.Join(", ", GetLocalLanIps());
+                DeviceStatusText.Text = $"IP: {ips} • QUIC :{_engine.QuicPort}";
+                BannerText.Text = $"My IP(s): {ips} • QUIC :{_engine.QuicPort} • TCP :{_engine.TcpPort} • BLE Peripheral={_wireless.BlePeripheralSupported}";
             });
         }
         catch (Exception ex)
@@ -136,6 +137,43 @@ public sealed partial class MainWindow : Window
     }
 
     private async void Refresh_Click(object sender, RoutedEventArgs e) => await _engine.Discovery.AnnounceOnceAsync();
+
+    private void AddPeerByIp_Click(object sender, RoutedEventArgs e)
+    {
+        string raw = PeerIpTextBox.Text.Trim();
+        if (string.IsNullOrEmpty(raw)) return;
+        string[] parts = raw.Split(':');
+        if (!System.Net.IPAddress.TryParse(parts[0], out var ip))
+        {
+            TransferStatusText.Text = $"Invalid IP address: {raw}";
+            return;
+        }
+        ushort quicPort = parts.Length > 1 && ushort.TryParse(parts[1], out ushort p) ? p : (ushort)48555;
+        byte[] idBytes = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(raw))[..16];
+        _engine.Discovery.InjectDirectPeer(new DiscoveredPeer(
+            idBytes, Convert.ToHexStringLower(idBytes), $"Android ({ip})", "Direct IP",
+            XShare.Core.Protocol.OsType.Android, ip, quicPort, 48556, 8, 512 * 1024,
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), false));
+        PeerIpTextBox.Text = "";
+        TransferStatusText.Text = $"Added direct peer {ip}:{quicPort}";
+    }
+
+    private static IEnumerable<string> GetLocalLanIps()
+    {
+        foreach (var ni in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
+            if (ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback) continue;
+            foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+            {
+                if (ua.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork &&
+                    !System.Net.IPAddress.IsLoopback(ua.Address))
+                {
+                    yield return ua.Address.ToString();
+                }
+            }
+        }
+    }
 
     private async void SendSelected_Click(object sender, RoutedEventArgs e)
     {

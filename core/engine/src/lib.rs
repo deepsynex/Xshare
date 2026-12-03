@@ -367,8 +367,9 @@ impl XShareEngine {
             }],
         };
         if let Ok(mut reg) = self.registry.try_write() {
-            reg.upsert_endpoint(peer);
+            reg.upsert_endpoint(peer.clone());
         }
+        let _ = self.events_tx.send(EngineEvent::PeerDiscovered { peer });
     }
 }
 

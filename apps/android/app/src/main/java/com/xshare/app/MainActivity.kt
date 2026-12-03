@@ -22,7 +22,9 @@ class MainActivity : ComponentActivity() {
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
-        ContextCompat.startForegroundService(this, Intent(this, XShareForegroundService::class.java))
+        runCatching {
+            ContextCompat.startForegroundService(this, Intent(this, XShareForegroundService::class.java))
+        }
         viewModel.initializeEngine()
     }
 
@@ -48,6 +50,7 @@ class MainActivity : ComponentActivity() {
                 XShareAppShell(
                     state = state,
                     onRefreshDiscovery = viewModel::refreshDiscovery,
+                    onAddManualPeer = viewModel::addManualPeer,
                     onPickFiles = { filePickerLauncher.launch(arrayOf("*/*")) },
                     onPickFolder = { folderPickerLauncher.launch(null) },
                     onTogglePeer = viewModel::togglePeerSelection,

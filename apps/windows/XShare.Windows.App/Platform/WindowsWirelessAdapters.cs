@@ -70,16 +70,21 @@ public sealed class WindowsWirelessAdapters : IDisposable
             if (BlePeripheralSupported)
             {
                 _blePublisher = new BluetoothLEAdvertisementPublisher();
+                byte[] localIp = GetPrimaryLanIpv4Bytes();
                 var beacon = new byte[36];
-                XShareServiceGuid.ToByteArray(bigEndian: true).CopyTo(beacon, 0);
+                byte[] uuidLe = XShareServiceGuid.ToByteArray(bigEndian: true);
+                Array.Reverse(uuidLe);
+                uuidLe.CopyTo(beacon, 0);
                 beacon[16] = (byte)'X';
                 beacon[17] = (byte)'S';
                 beacon[18] = 0x10;
                 beacon[19] = (byte)OsType.Windows;
                 deviceId.AsSpan(0, 8).CopyTo(beacon.AsSpan(20, 8));
-                beacon[28] = 0x03;
+                beacon[28] = localIp.Any(b => b != 0) ? (byte)0x07 : (byte)0x03;
                 beacon[29] = (byte)(quicPort >> 8);
                 beacon[30] = (byte)(quicPort & 0xFF);
+                localIp.CopyTo(beacon, 31);
+                beacon[35] = 0xA5;
                 _blePublisher.Advertisement.DataSections.Add(new BluetoothLEAdvertisementDataSection(0x21, beacon.AsBuffer()));
                 _blePublisher.Start();
             }
@@ -88,6 +93,24 @@ public sealed class WindowsWirelessAdapters : IDisposable
         {
             // Fallback cleanly to Wi-Fi LAN discovery if Bluetooth radio is disabled or unavailable.
         }
+    }
+
+    private static byte[] GetPrimaryLanIpv4Bytes()
+    {
+        foreach (var ni in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
+            if (ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback) continue;
+            foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+            {
+                if (ua.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork &&
+                    !System.Net.IPAddress.IsLoopback(ua.Address))
+                {
+                    return ua.Address.GetAddressBytes();
+                }
+            }
+        }
+        return [0, 0, 0, 0];
     }
 
     public void StartWifiDirectLegacyAp()

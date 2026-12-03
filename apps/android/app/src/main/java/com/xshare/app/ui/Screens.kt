@@ -8,6 +8,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -32,6 +33,7 @@ enum class XShareTab(val label: String) {
 fun XShareAppShell(
     state: XShareUiState,
     onRefreshDiscovery: () -> Unit,
+    onAddManualPeer: (String) -> Unit,
     onPickFiles: () -> Unit,
     onPickFolder: () -> Unit,
     onTogglePeer: (String) -> Unit,
@@ -56,7 +58,7 @@ fun XShareAppShell(
                             val icon = when (tab) {
                                 XShareTab.Home -> Icons.Default.Home
                                 XShareTab.Discover -> Icons.Default.Radar
-                                XShareTab.Send -> Icons.Default.Send
+                                XShareTab.Send -> Icons.AutoMirrored.Filled.Send
                                 XShareTab.Transfers -> Icons.Default.SwapVert
                                 XShareTab.History -> Icons.Default.History
                                 XShareTab.Settings -> Icons.Default.Settings
@@ -74,9 +76,10 @@ fun XShareAppShell(
                     state = state,
                     onSendClick = { activeTab = XShareTab.Send },
                     onReceiveClick = { activeTab = XShareTab.Discover },
+                    onAddManualPeer = onAddManualPeer,
                     onTogglePeer = onTogglePeer
                 )
-                XShareTab.Discover -> DiscoveryScreen(state, onRefreshDiscovery, onTogglePeer)
+                XShareTab.Discover -> DiscoveryScreen(state, onRefreshDiscovery, onAddManualPeer, onTogglePeer)
                 XShareTab.Send -> SendFilesScreen(state, onPickFiles, onPickFolder, onTogglePeer, onSendNow)
                 XShareTab.Transfers -> TransferDashboardScreen(state)
                 XShareTab.History -> TransferHistoryScreen(state)
@@ -116,8 +119,10 @@ private fun HomeDashboardScreen(
     state: XShareUiState,
     onSendClick: () -> Unit,
     onReceiveClick: () -> Unit,
+    onAddManualPeer: (String) -> Unit,
     onTogglePeer: (String) -> Unit
 ) {
+    var manualIp by remember { mutableStateOf("") }
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Box(
             modifier = Modifier
@@ -130,7 +135,7 @@ private fun HomeDashboardScreen(
                 Text("XShare", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold, color = Color.White)
                 Text(state.statusBanner, color = Color.White.copy(alpha = 0.88f))
                 Text(
-                    "BLE: ${if (state.bleAvailable) "On" else "Unavailable"} • Wi-Fi Direct: ${if (state.wifiDirectAvailable) "Ready" else "Fallback LAN"}",
+                    "My IP: ${state.localIp} • BLE: ${if (state.bleAvailable) "On" else "Off"} • Wi-Fi Direct: ${if (state.wifiDirectAvailable) "Ready" else "LAN"}",
                     style = MaterialTheme.typography.labelMedium,
                     color = Color.White.copy(alpha = 0.78f)
                 )
@@ -161,11 +166,24 @@ private fun HomeDashboardScreen(
         Text("Nearby Devices (${state.peers.size})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
         if (state.peers.isEmpty()) {
             Card(colors = CardDefaults.cardColors(containerColor = XShareSurface), shape = RoundedCornerShape(18.dp)) {
-                Text(
-                    "Searching via BLE & local Wi-Fi mDNS. Make sure XShare is open on the target Windows/macOS/iOS device.",
-                    modifier = Modifier.padding(16.dp),
-                    color = XShareTextMuted
-                )
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Searching via BLE & Wi-Fi. If your router blocks broadcast, enter your PC's IP shown in XShare Windows:",
+                        color = XShareTextMuted
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = manualIp,
+                            onValueChange = { manualIp = it },
+                            label = { Text("Peer IP (e.g. 192.168.1.9)") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(onClick = { if (manualIp.isNotBlank()) { onAddManualPeer(manualIp); manualIp = "" } }) {
+                            Text("Add")
+                        }
+                    }
+                }
             }
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -181,12 +199,26 @@ private fun HomeDashboardScreen(
 private fun DiscoveryScreen(
     state: XShareUiState,
     onRefresh: () -> Unit,
+    onAddManualPeer: (String) -> Unit,
     onTogglePeer: (String) -> Unit
 ) {
+    var manualIp by remember { mutableStateOf("") }
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text("Device Discovery", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
             IconButton(onClick = onRefresh) { Icon(Icons.Default.Refresh, contentDescription = "Refresh") }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = manualIp,
+                onValueChange = { manualIp = it },
+                label = { Text("Direct Peer IP (e.g. 192.168.1.9)") },
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            Button(onClick = { if (manualIp.isNotBlank()) { onAddManualPeer(manualIp); manualIp = "" } }) {
+                Text("Add")
+            }
         }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(state.peers, key = { it.deviceIdHex }) { peer ->

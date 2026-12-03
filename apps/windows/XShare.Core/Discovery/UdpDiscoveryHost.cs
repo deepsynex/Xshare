@@ -60,11 +60,21 @@ public sealed class UdpDiscoveryHost : IAsyncDisposable
         _udp.Client.Bind(new IPEndPoint(IPAddress.Any, discoveryPort));
         try
         {
-            _udp.JoinMulticastGroup(MulticastGroup);
+            foreach (var ni in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
+                foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                {
+                    if (ua.Address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(ua.Address))
+                    {
+                        try { _udp.JoinMulticastGroup(MulticastGroup, ua.Address); } catch { }
+                    }
+                }
+            }
         }
         catch
         {
-            // Fallback to subnet broadcast if multicast join is restricted on an interface.
+            try { _udp.JoinMulticastGroup(MulticastGroup); } catch { }
         }
     }
 
@@ -113,10 +123,35 @@ public sealed class UdpDiscoveryHost : IAsyncDisposable
         {
             await _udp.SendAsync(bytes, new IPEndPoint(MulticastGroup, DefaultDiscoveryPort), ct);
             await _udp.SendAsync(bytes, new IPEndPoint(IPAddress.Broadcast, DefaultDiscoveryPort), ct);
+            foreach (var bcast in GetSubnetBroadcastAddresses())
+            {
+                await _udp.SendAsync(bytes, new IPEndPoint(bcast, DefaultDiscoveryPort), ct);
+            }
         }
         catch
         {
             // Transient interface change or offline NIC ignored gracefully.
+        }
+    }
+
+    private static IEnumerable<IPAddress> GetSubnetBroadcastAddresses()
+    {
+        var seen = new HashSet<IPAddress>();
+        foreach (var ni in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
+            if (ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback) continue;
+            foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+            {
+                if (ua.Address.AddressFamily != AddressFamily.InterNetwork || ua.IPv4Mask == null) continue;
+                byte[] ip = ua.Address.GetAddressBytes();
+                byte[] mask = ua.IPv4Mask.GetAddressBytes();
+                byte[] bcast = new byte[4];
+                for (int i = 0; i < 4; i++)
+                    bcast[i] = (byte)(ip[i] | ~mask[i]);
+                var addr = new IPAddress(bcast);
+                if (seen.Add(addr)) yield return addr;
+            }
         }
     }
 
