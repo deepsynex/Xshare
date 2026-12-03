@@ -4,7 +4,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <RestoreConfigFile>$(MSBuildThisFileDirectory)..\..\apps\windows\NuGet.Config</RestoreConfigFile>
+    <RestoreConfigFile>$(MSBuildThisFileDirectory)..\..\apps\windows\NuGet.Offline.Config</RestoreConfigFile>
     <RestorePackagesPath>$(MSBuildThisFileDirectory)..\..\apps\windows\.nuget-empty</RestorePackagesPath>
   </PropertyGroup>
 </Project>

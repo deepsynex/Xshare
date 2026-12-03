@@ -15,14 +15,16 @@ public sealed partial class MainWindow : Window
     private readonly XspTransferEngine _engine;
     private readonly WindowsWirelessAdapters _wireless = new();
     private readonly List<string> _stagedPaths = [];
+    private bool _engineStarted;
 
     public MainWindow()
     {
-        InitializeComponent();
         string dataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "XShare");
         string downloadDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "XShare");
         var identity = DeviceIdentity.LoadOrCreate(dataDir);
         _engine = new XspTransferEngine(identity, Environment.MachineName, downloadDir);
+
+        InitializeComponent();
 
         _engine.OnIncomingOfferApproval = PromptUserConsentAsync;
         _engine.OnProgress += p => DispatcherQueue.TryEnqueue(() =>
@@ -44,15 +46,39 @@ public sealed partial class MainWindow : Window
 
     private async Task InitializeServicesAsync()
     {
-        await _engine.StartAsync();
-        _engine.Discovery.PeerUpdated += peer => DispatcherQueue.TryEnqueue(RefreshPeersUi);
-        await _wireless.StartAsync(_engine.Identity.DeviceId, _engine.QuicPort);
-
-        DispatcherQueue.TryEnqueue(() =>
+        try
         {
-            DeviceStatusText.Text = $"QUIC :{_engine.QuicPort} • TCP :{_engine.TcpPort}";
-            BannerText.Text = $"Device ID {_engine.Identity.DeviceIdHex[..12]}... • BLE Peripheral={_wireless.BlePeripheralSupported}";
-        });
+            await _engine.StartAsync();
+            _engineStarted = true;
+            _engine.Discovery.Discoverable = DiscoverableToggle?.IsOn ?? true;
+            _engine.AutoAcceptTrusted = AutoAcceptToggle?.IsOn ?? false;
+            _engine.Discovery.PeerUpdated += peer => DispatcherQueue.TryEnqueue(RefreshPeersUi);
+            _wireless.OnBlePeerDiscovered += b =>
+            {
+                if (b.Ipv4 != null && b.Port > 0 && System.Net.IPAddress.TryParse(b.Ipv4, out var ip))
+                {
+                    var idBytes = Convert.FromHexString(b.DeviceIdPrefixHex.PadRight(32, '0'));
+                    _engine.Discovery.InjectDirectPeer(new DiscoveredPeer(
+                        idBytes, b.DeviceIdPrefixHex, $"BLE Peer ({b.DeviceIdPrefixHex[..6]})", b.OsType.ToString(),
+                        b.OsType, ip, b.Port, 48556, 8, 512 * 1024, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), false));
+                }
+            };
+            await _wireless.StartAsync(_engine.Identity.DeviceId, _engine.QuicPort);
+
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                DeviceStatusText.Text = $"QUIC :{_engine.QuicPort} • TCP :{_engine.TcpPort}";
+                BannerText.Text = $"Device ID {_engine.Identity.DeviceIdHex[..12]}... • BLE Peripheral={_wireless.BlePeripheralSupported}";
+            });
+        }
+        catch (Exception ex)
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                DeviceStatusText.Text = "Port conflict";
+                BannerText.Text = $"Service start notice: {ex.Message}";
+            });
+        }
     }
 
     private async Task<bool> PromptUserConsentAsync(IncomingTransferPrompt offer)
@@ -137,8 +163,17 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void Discoverable_Toggled(object sender, RoutedEventArgs e) => _engine.Discovery.Discoverable = DiscoverableToggle.IsOn;
-    private void AutoAccept_Toggled(object sender, RoutedEventArgs e) => _engine.AutoAcceptTrusted = AutoAcceptToggle.IsOn;
+    private void Discoverable_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_engineStarted)
+            _engine.Discovery.Discoverable = DiscoverableToggle.IsOn;
+    }
+
+    private void AutoAccept_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_engine != null)
+            _engine.AutoAcceptTrusted = AutoAcceptToggle.IsOn;
+    }
     private void NavHome_Click(object sender, RoutedEventArgs e) => SectionTitle.Text = "Home Dashboard";
     private void NavDiscover_Click(object sender, RoutedEventArgs e) => SectionTitle.Text = "Device Discovery";
     private void NavSend_Click(object sender, RoutedEventArgs e) => SectionTitle.Text = "Send Files";

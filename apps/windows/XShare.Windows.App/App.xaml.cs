@@ -9,6 +9,16 @@ public partial class App : Application
     public App()
     {
         InitializeComponent();
+        UnhandledException += (_, e) =>
+        {
+            try
+            {
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "XShare");
+                Directory.CreateDirectory(dir);
+                File.AppendAllText(Path.Combine(dir, "ui_crash.log"), $"{DateTime.Now:O} {e.Exception}\n");
+            }
+            catch { }
+        };
     }
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)

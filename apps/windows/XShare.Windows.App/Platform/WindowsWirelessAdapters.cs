@@ -33,52 +33,60 @@ public sealed class WindowsWirelessAdapters : IDisposable
 
     public async Task StartAsync(byte[] deviceId, ushort quicPort)
     {
-        var adapter = await BluetoothAdapter.GetDefaultAsync();
-        BlePeripheralSupported = adapter?.IsPeripheralRoleSupported ?? false;
+        try
+        {
+            var adapter = await BluetoothAdapter.GetDefaultAsync();
+            if (adapter == null) return;
+            BlePeripheralSupported = adapter.IsPeripheralRoleSupported;
 
-        _bleWatcher = new BluetoothLEAdvertisementWatcher
-        {
-            ScanningMode = BluetoothLEScanningMode.Active
-        };
-        _bleWatcher.Received += (_, args) =>
-        {
-            foreach (var section in args.Advertisement.DataSections)
+            _bleWatcher = new BluetoothLEAdvertisementWatcher
             {
-                if (section.DataType == 0x21) // 128-bit Service Data UUID
+                ScanningMode = BluetoothLEScanningMode.Active
+            };
+            _bleWatcher.Received += (_, args) =>
+            {
+                foreach (var section in args.Advertisement.DataSections)
                 {
-                    byte[] raw = section.Data.ToArray();
-                    if (raw.Length == 36 && raw[16] == 'X' && raw[17] == 'S' && raw[18] == 0x10)
+                    if (section.DataType == 0x21) // 128-bit Service Data UUID
                     {
-                        var payload = raw.AsSpan(16, 20);
-                        var os = (OsType)payload[3];
-                        string prefix = Convert.ToHexStringLower(payload.Slice(4, 8));
-                        ushort port = (ushort)((payload[13] << 8) | payload[14]);
-                        string? ip = payload.Slice(15, 4).ToArray().Any(b => b != 0)
-                            ? $"{payload[15]}.{payload[16]}.{payload[17]}.{payload[18]}"
-                            : null;
-                        OnBlePeerDiscovered?.Invoke(new WindowsBleBeacon(
-                            args.BluetoothAddress, prefix, os, port, ip, args.RawSignalStrengthInDBm));
+                        byte[] raw = section.Data.ToArray();
+                        if (raw.Length == 36 && raw[16] == 'X' && raw[17] == 'S' && raw[18] == 0x10)
+                        {
+                            var payload = raw.AsSpan(16, 20);
+                            var os = (OsType)payload[3];
+                            string prefix = Convert.ToHexStringLower(payload.Slice(4, 8));
+                            ushort port = (ushort)((payload[13] << 8) | payload[14]);
+                            string? ip = payload.Slice(15, 4).ToArray().Any(b => b != 0)
+                                ? $"{payload[15]}.{payload[16]}.{payload[17]}.{payload[18]}"
+                                : null;
+                            OnBlePeerDiscovered?.Invoke(new WindowsBleBeacon(
+                                args.BluetoothAddress, prefix, os, port, ip, args.RawSignalStrengthInDBm));
+                        }
                     }
                 }
-            }
-        };
-        _bleWatcher.Start();
+            };
+            _bleWatcher.Start();
 
-        if (BlePeripheralSupported)
+            if (BlePeripheralSupported)
+            {
+                _blePublisher = new BluetoothLEAdvertisementPublisher();
+                var beacon = new byte[36];
+                XShareServiceGuid.ToByteArray(bigEndian: true).CopyTo(beacon, 0);
+                beacon[16] = (byte)'X';
+                beacon[17] = (byte)'S';
+                beacon[18] = 0x10;
+                beacon[19] = (byte)OsType.Windows;
+                deviceId.AsSpan(0, 8).CopyTo(beacon.AsSpan(20, 8));
+                beacon[28] = 0x03;
+                beacon[29] = (byte)(quicPort >> 8);
+                beacon[30] = (byte)(quicPort & 0xFF);
+                _blePublisher.Advertisement.DataSections.Add(new BluetoothLEAdvertisementDataSection(0x21, beacon.AsBuffer()));
+                _blePublisher.Start();
+            }
+        }
+        catch
         {
-            _blePublisher = new BluetoothLEAdvertisementPublisher();
-            var beacon = new byte[36];
-            XShareServiceGuid.ToByteArray().CopyTo(beacon, 0);
-            beacon[16] = (byte)'X';
-            beacon[17] = (byte)'S';
-            beacon[18] = 0x10;
-            beacon[19] = (byte)OsType.Windows;
-            deviceId.AsSpan(0, 8).CopyTo(beacon.AsSpan(20, 8));
-            beacon[28] = 0x03;
-            beacon[29] = (byte)(quicPort >> 8);
-            beacon[30] = (byte)(quicPort & 0xFF);
-            _blePublisher.Advertisement.DataSections.Add(new BluetoothLEAdvertisementDataSection(0x21, beacon.AsBuffer()));
-            _blePublisher.Start();
+            // Fallback cleanly to Wi-Fi LAN discovery if Bluetooth radio is disabled or unavailable.
         }
     }
 

@@ -25,6 +25,10 @@ DerivedData/
 *.xcworkspace/xcuserdata/
 *.xcodeproj/xcuserdata/
 
+# Python
+__pycache__/
+*.py[cod]
+
 # Runtime identity & test artifacts
 **/identity.json
 **/trusted_peers.json

@@ -4,7 +4,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <RestoreConfigFile>$(MSBuildThisFileDirectory)..\..\..\apps\windows\NuGet.Config</RestoreConfigFile>
+    <RestoreConfigFile>$(MSBuildThisFileDirectory)..\..\..\apps\windows\NuGet.Offline.Config</RestoreConfigFile>
     <RestorePackagesPath>$(MSBuildThisFileDirectory)..\..\..\apps\windows\.nuget-empty</RestorePackagesPath>
   </PropertyGroup>
   <ItemGroup>
