@@ -6,7 +6,6 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    PRODUCT_NAME: XShare
 targets:
   XShare:
     type: application
@@ -18,6 +17,7 @@ targets:
       path: Info.plist
     settings:
       base:
+        PRODUCT_NAME: XShare
         PRODUCT_BUNDLE_IDENTIFIER: com.xshare.ios
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
@@ -31,6 +31,7 @@ targets:
       - path: Tests/XShareIosTests
     settings:
       base:
+        PRODUCT_NAME: XShareTests
         GENERATE_INFOPLIST_FILE: YES
 schemes:
   XShare:
