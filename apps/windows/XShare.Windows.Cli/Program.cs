@@ -59,33 +59,66 @@ if (mode == "receive")
     return 0;
 }
 
+if (mode == "discover")
+{
+    await using var engine = new XspTransferEngine(identity, Environment.MachineName, Path.GetTempPath());
+    await engine.StartAsync(quicPort: 0, tcpPort: 0);
+    Console.WriteLine("Scanning for nearby XShare devices for 6 seconds...");
+    engine.Discovery.PeerUpdated += p =>
+        Console.WriteLine($"  FOUND: {p.DeviceName} ({p.OsType}) | IP={p.Address} | QUIC={p.QuicPort} | TCP={p.TcpPort} | ID={p.DeviceIdHex}");
+    await Task.Delay(6000);
+    var peers = engine.Discovery.SnapshotPeers();
+    Console.WriteLine($"Total discovered: {peers.Count}");
+    return 0;
+}
+
 if (mode == "send")
 {
     string? peerEndpoint = GetArg(args, "--peer");
     string? fileArg = GetArg(args, "--file");
-    if (string.IsNullOrWhiteSpace(peerEndpoint) || string.IsNullOrWhiteSpace(fileArg))
+    if (string.IsNullOrWhiteSpace(fileArg))
     {
         PrintUsage();
         return 1;
     }
 
-    var parts = peerEndpoint.Split(':');
-    var ip = IPAddress.Parse(parts[0]);
-    ushort port = parts.Length > 1 ? ushort.Parse(parts[1]) : (ushort)48555;
     bool useQuic = !args.Contains("--tcp");
-
     await using var engine = new XspTransferEngine(identity, Environment.MachineName, Path.GetTempPath());
-    await engine.StartAsync(discoveryPort: 0, quicPort: 0, tcpPort: 0);
+    await engine.StartAsync(discoveryPort: string.IsNullOrWhiteSpace(peerEndpoint) ? UdpDiscoveryHost.DefaultDiscoveryPort : 0, quicPort: 0, tcpPort: 0);
     engine.OnProgress += p =>
     {
         double pct = p.TotalBytes == 0 ? 100.0 : (p.BytesTransferred * 100.0 / p.TotalBytes);
         Console.Write($"\r[SENDING] {p.FileName}: {pct:F1}% ({p.SpeedBytesPerSec / (1024 * 1024):F2} MB/s)   ");
     };
 
-    var targetPeer = new DiscoveredPeer(
-        new byte[16], "direct", peerEndpoint, "Direct Peer", OsType.Unknown,
-        ip, useQuic ? port : (ushort)0, useQuic ? (ushort)48556 : port, 8, XspConstants.DefaultChunkSize,
-        DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), false);
+    DiscoveredPeer targetPeer;
+    if (!string.IsNullOrWhiteSpace(peerEndpoint))
+    {
+        var parts = peerEndpoint.Split(':');
+        var ip = IPAddress.Parse(parts[0]);
+        ushort port = parts.Length > 1 ? ushort.Parse(parts[1]) : (ushort)(useQuic ? 48555 : 48556);
+        targetPeer = new DiscoveredPeer(
+            new byte[16], "direct", peerEndpoint, "Direct Peer", OsType.Unknown,
+            ip, useQuic ? port : (ushort)0, useQuic ? (ushort)48556 : port, 8, XspConstants.DefaultChunkSize,
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), false);
+    }
+    else
+    {
+        Console.WriteLine("Discovering nearby XShare peers over Wi-Fi LAN...");
+        await Task.Delay(4000);
+        var discovered = engine.Discovery.SnapshotPeers();
+        if (discovered.Count == 0)
+        {
+            Console.WriteLine("No nearby XShare devices discovered. Pass --peer <ip:port> or ensure XShare is open on the target device.");
+            return 1;
+        }
+        for (int i = 0; i < discovered.Count; i++)
+            Console.WriteLine($"  [{i}] {discovered[i].DeviceName} ({discovered[i].OsType}) @ {discovered[i].Address}");
+        Console.Write("Select device index [0]: ");
+        string? choice = Console.ReadLine();
+        int idx = int.TryParse(choice, out int parsed) && parsed >= 0 && parsed < discovered.Count ? parsed : 0;
+        targetPeer = discovered[idx];
+    }
 
     var results = await engine.SendToPeersAsync([targetPeer], [fileArg], preferQuic: useQuic);
     Console.WriteLine();
@@ -106,6 +139,7 @@ static string? GetArg(string[] args, string flag)
 static void PrintUsage()
 {
     Console.WriteLine("XShare CLI (XSP v1.0)");
+    Console.WriteLine("  discover");
     Console.WriteLine("  receive [--out <dir>] [--name <deviceName>] [--yes]");
-    Console.WriteLine("  send --peer <ip:port> --file <fileOrFolderPath> [--tcp]");
+    Console.WriteLine("  send [--peer <ip:port>] --file <fileOrFolderPath> [--tcp]");
 }

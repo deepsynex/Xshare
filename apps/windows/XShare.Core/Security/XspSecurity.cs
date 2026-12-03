@@ -13,11 +13,11 @@ public sealed class DeviceIdentity
     public byte[] PublicKey32 { get; }
     public X509Certificate2 TlsCertificate { get; }
 
-    private readonly ECDsa _signingKey;
+    private readonly byte[] _ed25519Seed32;
 
-    private DeviceIdentity(ECDsa signingKey, byte[] publicKey32, X509Certificate2 cert)
+    private DeviceIdentity(byte[] ed25519Seed32, byte[] publicKey32, X509Certificate2 cert)
     {
-        _signingKey = signingKey;
+        _ed25519Seed32 = ed25519Seed32;
         PublicKey32 = publicKey32;
         DeviceId = SHA256.HashData(publicKey32)[..16];
         TlsCertificate = cert;
@@ -27,18 +27,22 @@ public sealed class DeviceIdentity
     {
         Directory.CreateDirectory(keyDirectory);
         string pfxPath = Path.Combine(keyDirectory, "xshare_identity.pfx");
-        string pubPath = Path.Combine(keyDirectory, "xshare_pub32.bin");
+        string seedPath = Path.Combine(keyDirectory, "xshare_ed25519_seed.bin");
 
-        if (File.Exists(pfxPath) && File.Exists(pubPath))
+        if (File.Exists(pfxPath) && File.Exists(seedPath))
         {
             var cert = X509CertificateLoader.LoadPkcs12FromFile(pfxPath, null, X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.Exportable);
-            var ecdsa = cert.GetECDsaPrivateKey() ?? throw new InvalidOperationException("Missing ECDSA key.");
-            byte[] pub = File.ReadAllBytes(pubPath);
-            return new DeviceIdentity(ecdsa, pub, cert);
+            byte[] seed = File.ReadAllBytes(seedPath);
+            if (seed.Length == 32)
+            {
+                byte[] pub = Ed25519.DerivePublicKey(seed);
+                return new DeviceIdentity(seed, pub, cert);
+            }
         }
 
         var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        byte[] pub32 = RandomNumberGenerator.GetBytes(32);
+        byte[] newSeed = RandomNumberGenerator.GetBytes(32);
+        byte[] pub32 = Ed25519.DerivePublicKey(newSeed);
         byte[] devId = SHA256.HashData(pub32)[..16];
         var req = new CertificateRequest($"CN=XShare-{Convert.ToHexStringLower(devId)}", key, HashAlgorithmName.SHA256);
         req.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, false));
@@ -50,14 +54,13 @@ public sealed class DeviceIdentity
 
         byte[] pfxBytes = certNew.Export(X509ContentType.Pkcs12);
         File.WriteAllBytes(pfxPath, pfxBytes);
-        File.WriteAllBytes(pubPath, pub32);
+        File.WriteAllBytes(seedPath, newSeed);
         var loadedCert = X509CertificateLoader.LoadPkcs12(pfxBytes, null, X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.Exportable);
-        var loadedKey = loadedCert.GetECDsaPrivateKey() ?? key;
-        return new DeviceIdentity(loadedKey, pub32, loadedCert);
+        return new DeviceIdentity(newSeed, pub32, loadedCert);
     }
 
-    public byte[] SignHelloTranscript(byte[] data) =>
-        _signingKey.SignData(data, HashAlgorithmName.SHA256);
+    public byte[] SignHelloTranscript(ReadOnlySpan<byte> data) =>
+        Ed25519.Sign(_ed25519Seed32, data);
 }
 
 public static class SasPairing

@@ -268,5 +268,23 @@ await RunTestAsync("7. Multi-Device Simultaneous Transfer with Isolated Recipien
     Directory.Delete(work, true);
 });
 
+await RunTestAsync("8. RFC 8032 Ed25519 Official Vector & Signature Verification", () =>
+{
+    // RFC 8032 Section 7.1 Test Vector 1 (empty message)
+    byte[] seed1 = Convert.FromHexString("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+    byte[] expectedPub1 = Convert.FromHexString("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+    byte[] expectedSig1 = Convert.FromHexString(
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155" +
+        "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
+    byte[] pub1 = Ed25519.DerivePublicKey(seed1);
+    byte[] sig1 = Ed25519.Sign(seed1, ReadOnlySpan<byte>.Empty);
+    Assert(pub1.SequenceEqual(expectedPub1), "RFC 8032 Ed25519 pubkey mismatch");
+    Assert(sig1.SequenceEqual(expectedSig1), "RFC 8032 Ed25519 signature mismatch");
+    Assert(Ed25519.Verify(pub1, ReadOnlySpan<byte>.Empty, sig1), "RFC 8032 verify failed");
+    sig1[0] ^= 0x01;
+    Assert(!Ed25519.Verify(pub1, ReadOnlySpan<byte>.Empty, sig1), "Tampered Ed25519 signature accepted");
+    return Task.CompletedTask;
+});
+
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;

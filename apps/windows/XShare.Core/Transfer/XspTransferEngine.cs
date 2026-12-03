@@ -395,15 +395,16 @@ public sealed class XspTransferEngine : IAsyncDisposable
             ulong nowMs = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             replay.ValidateAndRecord(helloFrame.Header.MessageId, helloFrame.Header.TimestampMs, nowMs);
 
+            var peerHello = XspCodec.DecodeHello(helloFrame.Payload);
+            VerifyPeerHello(peerHello, helloFrame.Header.SenderDeviceId);
+
             byte[] peerId = helloFrame.Header.SenderDeviceId;
             string peerIdHex = Convert.ToHexStringLower(peerId);
 
-            var respHello = new HelloPayload(
-                XspConstants.Version1_0, XspConstants.Version1_0, XspConstants.Version1_0,
-                XspConstants.TransportQuicLan | XspConstants.TransportTcpTls,
-                8, XspConstants.DefaultChunkSize,
-                RandomNumberGenerator.GetBytes(32), RandomNumberGenerator.GetBytes(32), Identity.PublicKey32,
-                new byte[64]);
+            var respHello = BuildSignedHello(
+                XspConstants.Version1_0,
+                RandomNumberGenerator.GetBytes(32),
+                RandomNumberGenerator.GetBytes(32));
             await ctrl.WriteFrameAsync(MakeFrame(MessageType.HelloAck, 0, peerId, XspCodec.EncodeHello(respHello)), ct);
 
             var offerFrame = await ctrl.ReadFrameAsync(ct);
@@ -608,16 +609,47 @@ public sealed class XspTransferEngine : IAsyncDisposable
 
     private async Task PerformClientHandshakeAsync(IXspStream ctrl, byte[] peerId, CancellationToken ct)
     {
-        var hello = new HelloPayload(
-            XspConstants.Version1_0, XspConstants.Version1_0, 0,
-            XspConstants.TransportQuicLan | XspConstants.TransportTcpTls,
-            8, XspConstants.DefaultChunkSize,
-            RandomNumberGenerator.GetBytes(32), RandomNumberGenerator.GetBytes(32), Identity.PublicKey32,
-            new byte[64]);
+        var hello = BuildSignedHello(
+            0,
+            RandomNumberGenerator.GetBytes(32),
+            RandomNumberGenerator.GetBytes(32));
         await ctrl.WriteFrameAsync(MakeFrame(MessageType.Hello, XspConstants.FlagAckRequested, peerId, XspCodec.EncodeHello(hello)), ct);
         var ack = await ctrl.ReadFrameAsync(ct) ?? throw new EndOfStreamException("Missing HelloAck.");
         if (ack.Header.MsgType != MessageType.HelloAck)
             throw new InvalidDataException("Expected HelloAck.");
+        VerifyPeerHello(XspCodec.DecodeHello(ack.Payload), ack.Header.SenderDeviceId);
+    }
+
+    private HelloPayload BuildSignedHello(ushort selectedVersion, byte[] nonce32, byte[] x25519Pub32)
+    {
+        byte[] transcript = BuildHelloTranscript(XspConstants.Version1_0, XspConstants.Version1_0, nonce32, x25519Pub32);
+        byte[] sig = Identity.SignHelloTranscript(transcript);
+        return new HelloPayload(
+            XspConstants.Version1_0, XspConstants.Version1_0, selectedVersion,
+            XspConstants.TransportQuicLan | XspConstants.TransportTcpTls,
+            8, XspConstants.DefaultChunkSize,
+            nonce32, x25519Pub32, Identity.PublicKey32, sig);
+    }
+
+    private static void VerifyPeerHello(HelloPayload hello, byte[] senderDeviceId)
+    {
+        byte[] derived = SHA256.HashData(hello.Ed25519Pubkey32)[..16];
+        if (!derived.AsSpan().SequenceEqual(senderDeviceId))
+            throw new SecurityException("Peer device ID does not match Ed25519 public key.");
+        byte[] transcript = BuildHelloTranscript(hello.MinVersion, hello.MaxVersion, hello.Nonce32, hello.X25519Ephemeral32);
+        if (!Ed25519.Verify(hello.Ed25519Pubkey32, transcript, hello.Signature64))
+            throw new SecurityException("Peer Hello Ed25519 signature verification failed.");
+    }
+
+    private static byte[] BuildHelloTranscript(ushort minVersion, ushort maxVersion, byte[] nonce32, byte[] x25519Pub32)
+    {
+        byte[] buf = new byte[10 + 4 + 32 + 32];
+        "XSP1-HELLO"u8.CopyTo(buf);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16BigEndian(buf.AsSpan(10, 2), minVersion);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16BigEndian(buf.AsSpan(12, 2), maxVersion);
+        nonce32.AsSpan(0, 32).CopyTo(buf.AsSpan(14, 32));
+        x25519Pub32.AsSpan(0, 32).CopyTo(buf.AsSpan(46, 32));
+        return buf;
     }
 
     private XspFrame MakeFrame(MessageType type, ushort flags, byte[] receiverId, byte[] payload) =>
