@@ -89,6 +89,26 @@ dotnet build apps/windows/XShare.Windows.App/XShare.Windows.App.csproj -c Releas
 
 ---
 
+## 4B. Building the iOS App (`apps/ios/`)
+
+> **Note:** Apple requires **macOS + Xcode 15+** to compile and sign iOS `.ipa` binaries (`xcodebuild` does not run on Windows).
+
+### Option 1: Build on a Mac with Xcode
+```bash
+brew install xcodegen
+cd apps/ios
+xcodegen generate
+open XShare.xcodeproj
+```
+1. Select your **Apple Development Team** under *Signing & Capabilities*.
+2. Connect your iPhone/iPad via USB, select it as the run target, and click **Run (⌘R)**.
+3. On first launch, allow **Local Network**, **Bluetooth**, and **Photos** permissions.
+
+### Option 2: Build Unsigned `.ipa` via GitHub Actions
+Push changes or trigger the `Build XShare iOS` workflow ([.github/workflows/ios-build.yml](../.github/workflows/ios-build.yml)), which runs on `macos-15`, executes `XShareTests`, and uploads `XShare-unsigned.ipa` (installable via AltStore / Sideloadly or re-signed with an Apple developer profile).
+
+---
+
 ## 5. Milestone 1 Real-Device Android → Windows Testing Procedure
 
 1. Connect the Android phone and Windows PC to the **same Wi-Fi network** OR enable **Android Local-Only Hotspot / Windows Mobile Hotspot** (no internet connection required!).

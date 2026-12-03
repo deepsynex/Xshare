@@ -2,16 +2,59 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>XShare</string>
+    <key>CFBundleExecutable</key>
+    <string>$(EXECUTABLE_NAME)</string>
+    <key>CFBundleIdentifier</key>
+    <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
     <key>CFBundleName</key>
     <string>XShare</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>UIApplicationSceneManifest</key>
+    <dict>
+        <key>UIApplicationSupportsMultipleScenes</key>
+        <false/>
+    </dict>
+    <key>UILaunchScreen</key>
+    <dict>
+        <key>UIColorName</key>
+        <string></string>
+    </dict>
+    <key>UISupportedInterfaceOrientations</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+        <string>UIInterfaceOrientationLandscapeRight</string>
+    </array>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>XShare uses your local Wi-Fi network to discover and transfer files directly with nearby devices without internet.</string>
+    <string>XShare uses your local Wi-Fi network to discover nearby Android, Windows, Mac, and iOS devices and transfer files directly without internet.</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_xshare._tcp</string>
         <string>_xshare._udp</string>
     </array>
     <key>NSBluetoothAlwaysUsageDescription</key>
-    <string>XShare uses Bluetooth Low Energy to discover nearby devices and establish direct Wi-Fi connections.</string>
+    <string>XShare uses Bluetooth Low Energy to discover nearby devices and bootstrap direct Wi-Fi connections.</string>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>XShare needs access to Photos and Videos you choose to share with nearby devices.</string>
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>bluetooth-central</string>
+        <string>bluetooth-peripheral</string>
+    </array>
+    <key>UIFileSharingEnabled</key>
+    <true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key>
+    <true/>
 </dict>
 </plist>

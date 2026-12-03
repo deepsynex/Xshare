@@ -23,6 +23,8 @@ apps/android/app/src/main/jniLibs/
 # Apple / Xcode
 .build/
 DerivedData/
+apps/ios/XShare.xcodeproj/
+apps/ios/build/
 *.xcworkspace/xcuserdata/
 *.xcodeproj/xcuserdata/
 
