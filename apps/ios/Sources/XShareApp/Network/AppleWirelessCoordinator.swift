@@ -3,7 +3,6 @@ import Darwin
 import Foundation
 import Network
 import NetworkExtension
-import UIKit
 
 #if canImport(WiFiAware)
 import WiFiAware
@@ -40,6 +39,7 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
     @Published public var hotspotNotice: String = ""
 
     private let identity: XspDeviceIdentity
+    private let deviceModelName = AppleWirelessCoordinator.hardwareModel()
     private var deviceNameProvider: () -> String
     private var quicPortProvider: () -> UInt16
     private var tcpPortProvider: () -> UInt16
@@ -162,7 +162,7 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
         browser = br
     }
 
-    private func resolveBonjourEndpoint(_ endpoint: NWEndpoint, serviceName: String) {
+    private func resolveBonjourEndpoint(_ endpoint: Network.NWEndpoint, serviceName: String) {
         let conn = NWConnection(to: endpoint, using: .tcp)
         conn.stateUpdateHandler = { [weak self, weak conn] state in
             if case .ready = state,
@@ -276,7 +276,7 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
             maxChunkSize: XspConstants.defaultChunkSize,
             ed25519Pubkey: identity.publicKey32,
             deviceName: deviceNameProvider(),
-            deviceModel: UIDevice.current.model
+            deviceModel: deviceModelName
         )
         guard let encodedPayload = try? XspCodec.encodeDiscoveryAnnounce(payload) else { return }
         let msgId = Data((0..<16).map { _ in UInt8.random(in: 0...255) })
@@ -408,7 +408,7 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
                     var bcastIp = ip
                     if let maskSa = cur.pointee.ifa_netmask {
                         let maskSin = maskSa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
-                        var bAddr = in_addr(s_addr: sin.sin_addr.s_addr | ~maskSin.sin_addr.s_addr)
+                        let bAddr = in_addr(s_addr: sin.sin_addr.s_addr | ~maskSin.sin_addr.s_addr)
                         bcastIp = String(cString: inet_ntoa(bAddr))
                     }
                     return (ip, bcastIp)
@@ -417,5 +417,15 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
             ptr = cur.pointee.ifa_next
         }
         return nil
+    }
+
+    private static func hardwareModel() -> String {
+        var sysinfo = utsname()
+        uname(&sysinfo)
+        return withUnsafePointer(to: &sysinfo.machine) {
+            $0.withMemoryRebound(to: CChar.self, capacity: Int(_SYS_NAMELEN)) {
+                String(cString: $0)
+            }
+        }
     }
 }
