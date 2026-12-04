@@ -454,7 +454,7 @@ public final class XspTransferEngine: ObservableObject {
             let resp = try await Self.readFrame(conn)
             if resp.header.msgType == .transferReject {
                 let rej = try XspCodec.decodeTransferReject(resp.payload)
-                await recordOutcome(tidHex: tidHex, peerName: peer.deviceName, direction: "Sent", fileCount: manifest.count, totalBytes: totalBytes, status: "Rejected: \(rej.reason)")
+                await recordOutcome(tidHex: tidHex, peerIdHex: peer.deviceIdHex, peerName: peer.deviceName, direction: "Sent", fileCount: manifest.count, totalBytes: totalBytes, status: "Rejected: \(rej.reason)")
                 return
             }
             guard resp.header.msgType == .transferAccept else {
