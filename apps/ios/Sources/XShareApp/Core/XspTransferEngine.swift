@@ -720,9 +720,10 @@ public final class XspTransferEngine: ObservableObject {
         if useQuic {
             let opts = NWProtocolQUIC.Options(alpn: [XspConstants.alpn])
             opts.direction = .bidirectional
-            opts.initialMaxData = 10_485_760
-            opts.initialMaxStreamDataBidirectionalLocal = 2_097_152
-            opts.initialMaxStreamDataBidirectionalRemote = 2_097_152
+            opts.idleTimeout = 120_000
+            opts.initialMaxData = 16_777_216
+            opts.initialMaxStreamDataBidirectionalLocal = 4_194_304
+            opts.initialMaxStreamDataBidirectionalRemote = 4_194_304
             opts.initialMaxStreamsBidirectional = 16
             let sec = opts.securityProtocolOptions
             sec_protocol_options_set_min_tls_protocol_version(sec, .TLSv13)
@@ -1214,6 +1215,10 @@ public final class XspTransferEngine: ObservableObject {
 
         return await withCheckedContinuation { continuation in
             Task { @MainActor in
+                if self.pendingContinuation != nil {
+                    continuation.resume(returning: false)
+                    return
+                }
                 self.pendingContinuation = continuation
                 self.pendingOffer = prompt
                 if UIApplication.shared.applicationState != .active {
@@ -1477,7 +1482,9 @@ public final class XspTransferEngine: ObservableObject {
     nonisolated private static func sendFrame(_ conn: NWConnection, frame: XspFrame) async throws {
         let data = try frame.encode()
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let once = OnceFlag()
             conn.send(content: data, completion: .contentProcessed { err in
+                guard once.claim() else { return }
                 if let err { cont.resume(throwing: err) }
                 else { cont.resume() }
             })

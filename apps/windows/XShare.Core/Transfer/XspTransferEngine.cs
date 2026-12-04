@@ -227,78 +227,92 @@ public sealed class XspTransferEngine : IAsyncDisposable
         {
             await DisconnectPeerLockedAsync(emitEvent: true);
 
-            IXspSession session = await ConnectTransportSessionAsync(peer, preferQuic, ct);
-            IXspStream? ctrl = null;
-            try
+            bool tryQuic = preferQuic;
+            while (true)
             {
-                ctrl = await session.OpenStreamAsync(ct);
-                var (actualId, sasCode, sharedSecret, clientNonce, serverNonce) =
-                    await PerformClientHandshakeAsync(ctrl, peer.DeviceId, ct);
-
-                byte[] pairingId = RandomNumberGenerator.GetBytes(16);
-                byte[] initNonce = RandomNumberGenerator.GetBytes(32);
-                byte[] commitment = PinPairing.ComputePinCommitment(sharedSecret, clientNonce, serverNonce, pin4Digit);
-                byte[] sig = PinPairing.SignPairRequest(Identity, pairingId, commitment, initNonce);
-                var pairReq = new PairRequestPayload(pairingId, commitment, initNonce, sig);
-                await ctrl.WriteFrameAsync(
-                    MakeFrame(MessageType.PairRequest, XspConstants.FlagAckRequested, actualId, XspCodec.EncodePairRequest(pairReq)),
-                    ct);
-
-                using var pinCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                pinCts.CancelAfter(TimeSpan.FromSeconds(15));
-                var pairResp = await ctrl.ReadFrameAsync(pinCts.Token)
-                    ?? throw new EndOfStreamException("Connection closed awaiting 4-digit PIN response.");
-                if (pairResp.Header.MsgType != MessageType.PairComplete)
-                    throw new InvalidDataException("Expected PairComplete response.");
-                var pc = XspCodec.DecodePairComplete(pairResp.Payload);
-                if (!pc.PairingId.AsSpan().SequenceEqual(pairingId) || pc.Status != 0)
-                    throw new UnauthorizedAccessException("Incorrect 4-digit PIN.");
-
-                byte[] pingPayload = RandomNumberGenerator.GetBytes(8);
-                await ctrl.WriteFrameAsync(MakeFrame(MessageType.Ping, XspConstants.FlagAckRequested, actualId, pingPayload), ct);
-                using var pingCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                pingCts.CancelAfter(TimeSpan.FromSeconds(8));
-                var pong = await ctrl.ReadFrameAsync(pingCts.Token) ?? throw new EndOfStreamException("Connection closed awaiting Pong.");
-                if (pong.Header.MsgType != MessageType.Pong || !pong.Payload.AsSpan().SequenceEqual(pingPayload))
-                    throw new InvalidDataException("Invalid Ping/Pong keepalive handshake.");
-
-                string actualHex = Convert.ToHexStringLower(actualId);
-                _pinVerifiedPeersHex[actualHex] = 1;
-                TrustedDeviceIdsHex.Add(actualHex);
-
-                var remoteIp = session.RemoteEndPoint?.Address ?? peer.Address;
-                var updatedPeer = peer with
+                IXspSession session = await ConnectTransportSessionAsync(peer, tryQuic, ct);
+                IXspStream? ctrl = null;
+                try
                 {
-                    DeviceId = actualId,
-                    DeviceIdHex = actualHex,
-                    Address = remoteIp,
-                    Trusted = true,
-                    LastSeenMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                    IsVerified = true,
-                    BleAddress = session.BleAddress ?? peer.BleAddress
-                };
-                _discovery?.PromoteVerifiedPeer(updatedPeer, peer.DeviceIdHex);
-                if (_discovery != null && _discovery.TryGetPeer(actualHex, out var stored) && stored != null)
-                    updatedPeer = stored;
+                    ctrl = await session.OpenStreamAsync(ct);
+                    var (actualId, sasCode, sharedSecret, clientNonce, serverNonce) =
+                        await PerformClientHandshakeAsync(ctrl, peer.DeviceId, ct);
 
-                var connInfo = new ConnectedPeerSession(updatedPeer, sasCode, session.TransportLabel);
-                var keepaliveCts = new CancellationTokenSource();
-                _activeConnCts = keepaliveCts;
-                _connectedPeer = connInfo;
+                    byte[] pairingId = RandomNumberGenerator.GetBytes(16);
+                    byte[] initNonce = RandomNumberGenerator.GetBytes(32);
+                    byte[] commitment = PinPairing.ComputePinCommitment(sharedSecret, clientNonce, serverNonce, pin4Digit);
+                    byte[] sig = PinPairing.SignPairRequest(Identity, pairingId, commitment, initNonce);
+                    var pairReq = new PairRequestPayload(pairingId, commitment, initNonce, sig);
+                    await ctrl.WriteFrameAsync(
+                        MakeFrame(MessageType.PairRequest, XspConstants.FlagAckRequested, actualId, XspCodec.EncodePairRequest(pairReq)),
+                        ct);
 
-                SemaphoreSlim? bleLock = session.BleAddress != null ? new SemaphoreSlim(1, 1) : null;
-                if (bleLock != null)
-                    _activeBleControl = (bleLock, ctrl, actualHex);
+                    using var pinCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    pinCts.CancelAfter(TimeSpan.FromSeconds(15));
+                    var pairResp = await ctrl.ReadFrameAsync(pinCts.Token)
+                        ?? throw new EndOfStreamException("Connection closed awaiting 4-digit PIN response.");
+                    if (pairResp.Header.MsgType != MessageType.PairComplete)
+                        throw new InvalidDataException("Expected PairComplete response.");
+                    var pc = XspCodec.DecodePairComplete(pairResp.Payload);
+                    if (!pc.PairingId.AsSpan().SequenceEqual(pairingId) || pc.Status != 0)
+                        throw new UnauthorizedAccessException("Incorrect 4-digit PIN.");
 
-                _ = RunConnectedKeepaliveAsync(session, ctrl, bleLock, actualId, actualHex, keepaliveCts);
-                OnPeerConnected?.Invoke(updatedPeer, sasCode, session.TransportLabel);
-                return connInfo;
-            }
-            catch
-            {
-                if (ctrl != null) try { await ctrl.DisposeAsync(); } catch { }
-                try { await session.DisposeAsync(); } catch { }
-                throw;
+                    byte[] pingPayload = RandomNumberGenerator.GetBytes(8);
+                    await ctrl.WriteFrameAsync(MakeFrame(MessageType.Ping, XspConstants.FlagAckRequested, actualId, pingPayload), ct);
+                    using var pingCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    pingCts.CancelAfter(TimeSpan.FromSeconds(8));
+                    var pong = await ctrl.ReadFrameAsync(pingCts.Token) ?? throw new EndOfStreamException("Connection closed awaiting Pong.");
+                    if (pong.Header.MsgType != MessageType.Pong || !pong.Payload.AsSpan().SequenceEqual(pingPayload))
+                        throw new InvalidDataException("Invalid Ping/Pong keepalive handshake.");
+
+                    string actualHex = Convert.ToHexStringLower(actualId);
+                    _pinVerifiedPeersHex[actualHex] = 1;
+                    TrustedDeviceIdsHex.Add(actualHex);
+
+                    var remoteIp = session.RemoteEndPoint?.Address ?? peer.Address;
+                    var updatedPeer = peer with
+                    {
+                        DeviceId = actualId,
+                        DeviceIdHex = actualHex,
+                        Address = remoteIp,
+                        Trusted = true,
+                        LastSeenMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                        IsVerified = true,
+                        BleAddress = session.BleAddress ?? peer.BleAddress
+                    };
+                    _discovery?.PromoteVerifiedPeer(updatedPeer, peer.DeviceIdHex);
+                    if (_discovery != null && _discovery.TryGetPeer(actualHex, out var stored) && stored != null)
+                        updatedPeer = stored;
+
+                    var connInfo = new ConnectedPeerSession(updatedPeer, sasCode, session.TransportLabel);
+                    var keepaliveCts = new CancellationTokenSource();
+                    _activeConnCts = keepaliveCts;
+                    _connectedPeer = connInfo;
+
+                    SemaphoreSlim? bleLock = session.BleAddress != null ? new SemaphoreSlim(1, 1) : null;
+                    if (bleLock != null)
+                        _activeBleControl = (bleLock, ctrl, actualHex);
+
+                    _ = RunConnectedKeepaliveAsync(session, ctrl, bleLock, actualId, actualHex, keepaliveCts);
+                    OnPeerConnected?.Invoke(updatedPeer, sasCode, session.TransportLabel);
+                    return connInfo;
+                }
+                catch (Exception ex) when (tryQuic &&
+                                           session.TransportLabel.Contains("QUIC", StringComparison.OrdinalIgnoreCase) &&
+                                           ex is not UnauthorizedAccessException &&
+                                           peer.TcpPort > 0 &&
+                                           !ct.IsCancellationRequested)
+                {
+                    if (ctrl != null) try { await ctrl.DisposeAsync(); } catch { }
+                    try { await session.DisposeAsync(); } catch { }
+                    tryQuic = false;
+                }
+                catch
+                {
+                    if (ctrl != null) try { await ctrl.DisposeAsync(); } catch { }
+                    try { await session.DisposeAsync(); } catch { }
+                    throw;
+                }
             }
         }
         finally
@@ -470,13 +484,40 @@ public sealed class XspTransferEngine : IAsyncDisposable
                 }
             }
 
-            await using var session = await ConnectTransportSessionAsync(peer, preferQuic, ct);
-            await using var ctrl = await session.OpenStreamAsync(ct);
-            await PerformClientHandshakeAsync(ctrl, peer.DeviceId, ct);
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                bool useQuicAttempt = preferQuic && attempt == 0;
+                await using var session = await ConnectTransportSessionAsync(peer, useQuicAttempt, ct);
+                bool isQuicSession = session.TransportLabel.Contains("QUIC", StringComparison.OrdinalIgnoreCase);
+                await using var ctrl = await session.OpenStreamAsync(ct);
+                try
+                {
+                    await PerformClientHandshakeAsync(ctrl, peer.DeviceId, ct);
+                    uint chunkSz = session.BleAddress != null ? Math.Min(preferredChunkSize, 65536u) : preferredChunkSize;
+                    var outcome = await SendOverControlStreamAsync(
+                        session, ctrl, peer, transferId, tidHex, manifest, chunkSz, maxStreams, ct);
 
-            uint chunkSz = session.BleAddress != null ? Math.Min(preferredChunkSize, 65536u) : preferredChunkSize;
-            return await SendOverControlStreamAsync(
-                session, ctrl, peer, transferId, tidHex, manifest, chunkSz, maxStreams, ct);
+                    if (!outcome.Success &&
+                        isQuicSession &&
+                        preferQuic &&
+                        peer.TcpPort > 0 &&
+                        !ct.IsCancellationRequested &&
+                        outcome.ErrorMessage is { } msg &&
+                        (msg.Contains("QUIC", StringComparison.OrdinalIgnoreCase) ||
+                         msg.Contains("abort", StringComparison.OrdinalIgnoreCase) ||
+                         msg.Contains("reset", StringComparison.OrdinalIgnoreCase) ||
+                         msg.Contains("closed", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        continue; // Seamless fallback to TCP + TLS 1.3 if peer QUIC aborts mid-transfer
+                    }
+                    return outcome;
+                }
+                catch when (isQuicSession && preferQuic && peer.TcpPort > 0 && !ct.IsCancellationRequested)
+                {
+                    // Seamless fallback to TCP + TLS 1.3 if QUIC handshake/stream aborts
+                }
+            }
+            return new RecipientTransferOutcome(peer.DeviceIdHex, false, false, "Transfer failed after QUIC and TCP+TLS attempts.");
         }
         catch (Exception ex)
         {

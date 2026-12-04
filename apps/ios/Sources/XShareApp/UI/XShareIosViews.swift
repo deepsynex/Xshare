@@ -638,6 +638,7 @@ private struct MasterTransferProgressCard: View {
         let totalAll = items.reduce(UInt64(0)) { $0 + $1.totalBytes }
         let doneAll = items.reduce(UInt64(0)) { $0 + min($1.bytesTransferred, $1.totalBytes) }
         let totalSpeed = items.filter { $0.state != "Completed" }.reduce(0.0) { $0 + $1.speedBytesPerSec }
+        let safeSpeedBytes = totalSpeed.isFinite && totalSpeed >= 0 ? UInt64(min(totalSpeed, 10_000_000_000)) : 0
         let allCompleted = items.allSatisfy { $0.state == "Completed" }
         let rawFrac = totalAll > 0 ? min(1.0, Double(doneAll) / Double(totalAll)) : 0.0
         let displayFrac = allCompleted ? 1.0 : min(0.99, rawFrac)
@@ -653,7 +654,7 @@ private struct MasterTransferProgressCard: View {
                  ? "Completed • \(formatBytes(totalAll)) (SHA-256 Verified)"
                  : (rawFrac >= 0.99 && doneAll >= totalAll && totalAll > 0
                     ? "Verifying SHA-256... (99%)"
-                    : "\(Int(displayFrac * 100))% • \(formatBytes(doneAll)) / \(formatBytes(totalAll)) • \(formatBytes(UInt64(totalSpeed)))/s"))
+                    : "\(Int(displayFrac * 100))% • \(formatBytes(doneAll)) / \(formatBytes(totalAll)) • \(formatBytes(safeSpeedBytes))/s"))
                 .font(.caption)
                 .foregroundColor(allCompleted ? Color(red: 0.55, green: 0.94, blue: 0.72) : XSharePalette.cyan)
         }
