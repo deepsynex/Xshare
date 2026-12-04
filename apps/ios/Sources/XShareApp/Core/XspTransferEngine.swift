@@ -42,6 +42,14 @@ public struct ConnectedPeerSession: Equatable, Sendable {
     public let transportLabel: String
 }
 
+public struct LocalSharedFile: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let url: URL
+    public let name: String
+    public let sizeBytes: UInt64
+    public let modifiedAt: Date
+}
+
 private struct ChunkBitmap: Codable {
     var totalChunks: UInt64
     var bytes: [UInt8]
@@ -93,6 +101,7 @@ public final class XspTransferEngine: ObservableObject {
     @Published public var connectedPeer: ConnectedPeerSession?
     @Published public var isConnecting: Bool = false
     @Published public var pairingPin: String = XspPinPairing.generatePin4Digit()
+    @Published public var recentFiles: [LocalSharedFile] = []
 
     public let identity: XspDeviceIdentity
     public let downloadDirectory: URL
@@ -212,6 +221,40 @@ public final class XspTransferEngine: ObservableObject {
             Task.detached { [weak self] in
                 await self?.handleIncomingLink(.ble(channel, bleId))
             }
+        }
+        refreshRecentFiles()
+    }
+
+    public func refreshRecentFiles() {
+        let dir = downloadDirectory
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        var list: [LocalSharedFile] = []
+        for u in urls {
+            let ext = u.pathExtension.lowercased()
+            if ext == "xsharepart" || ext == "xsharestate" { continue }
+            guard let vals = try? u.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+                  vals.isRegularFile == true else { continue }
+            list.append(LocalSharedFile(
+                id: u.path,
+                url: u,
+                name: u.lastPathComponent,
+                sizeBytes: UInt64(vals.fileSize ?? 0),
+                modifiedAt: vals.contentModificationDate ?? Date()
+            ))
+        }
+        recentFiles = list.sorted { $0.modifiedAt > $1.modifiedAt }
+    }
+
+    public func quickStageFile(_ file: LocalSharedFile) {
+        addStagedURLs([file.url])
+        if connectedPeer != nil {
+            sendStagedFilesToConnected()
+        } else {
+            statusBanner = "Staged \(file.name). Tap a Nearby Device and enter its 4-digit PIN to send."
         }
     }
 
@@ -1078,6 +1121,7 @@ public final class XspTransferEngine: ObservableObject {
                 timestampMs: Self.nowMs(),
                 status: status
             ), at: 0)
+            self.refreshRecentFiles()
         }
     }
 

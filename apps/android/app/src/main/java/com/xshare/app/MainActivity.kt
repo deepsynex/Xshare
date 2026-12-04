@@ -50,6 +50,7 @@ class MainActivity : ComponentActivity() {
                 XShareAppShell(
                     state = state,
                     onRefreshDiscovery = viewModel::refreshDiscovery,
+                    onRefreshFiles = viewModel::refreshRecentFiles,
                     onRegeneratePin = viewModel::regeneratePairPin,
                     onConnectPeer = viewModel::connectPeer,
                     onDisconnectPeer = viewModel::disconnectPeer,
@@ -58,6 +59,7 @@ class MainActivity : ComponentActivity() {
                     onPickFolder = { folderPickerLauncher.launch(null) },
                     onClearStaged = viewModel::clearStagedFiles,
                     onSendNow = viewModel::sendStagedFiles,
+                    onQuickShareFile = viewModel::stageAndQuickShareFile,
                     onRespondOffer = viewModel::respondToOffer,
                     onUpdateDeviceName = viewModel::updateDeviceName,
                     onToggleDiscoverable = viewModel::setDiscoverable,

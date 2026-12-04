@@ -6,18 +6,26 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 
-val XShareBg = Color(0xFF0A0D16)
-val XShareSurface = Color(0xFF131826)
-val XShareSurfaceAlt = Color(0xFF1C2338)
-val XShareBlue = Color(0xFF3B82F6)
-val XSharePurple = Color(0xFF8B5CF6)
-val XShareCyan = Color(0xFF22D3EE)
-val XShareGreen = Color(0xFF10B981)
+val XShareBg = Color(0xFF060D21)
+val XShareBgDeep = Color(0xFF040814)
+val XShareBgGlow = Color(0xFF0E2356)
+val XShareSurface = Color(0xFF0E1730)
+val XShareSurfaceAlt = Color(0xFF152040)
+val XShareBorder = Color(0xFF1F305C)
+val XShareBlue = Color(0xFF1AA7FF)
+val XShareBlueDeep = Color(0xFF0062FF)
+val XSharePurple = Color(0xFFA05AFF)
+val XSharePurpleDeep = Color(0xFF5D46F6)
+val XShareCyan = Color(0xFF38BDF8)
+val XShareGreen = Color(0xFF22C55E)
 val XShareRed = Color(0xFFEF4444)
+val XShareOrange = Color(0xFFF59E0B)
 val XShareTextPrimary = Color(0xFFF8FAFC)
-val XShareTextMuted = Color(0xFF94A3B8)
+val XShareTextMuted = Color(0xFF8EA3CF)
 
-val XShareAccentGradient = Brush.linearGradient(listOf(XShareBlue, XSharePurple))
+val XShareAccentGradient = Brush.linearGradient(listOf(XShareBlue, XShareBlueDeep))
+val XShareReceiveGradient = Brush.linearGradient(listOf(XSharePurple, XSharePurpleDeep))
+val XShareScreenBgGradient = Brush.verticalGradient(listOf(XShareBgGlow, XShareBg, XShareBgDeep))
 
 private val DarkScheme = darkColorScheme(
     primary = XShareBlue,

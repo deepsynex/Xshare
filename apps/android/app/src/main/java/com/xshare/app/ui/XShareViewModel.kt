@@ -71,6 +71,13 @@ data class HistoryItemUiModel(
     val status: String
 )
 
+data class LocalFileUiModel(
+    val name: String,
+    val path: String,
+    val sizeBytes: Long,
+    val modifiedMs: Long
+)
+
 data class XShareUiState(
     val myDeviceIdHex: String = "",
     val pairingPin: String = "----",
@@ -86,6 +93,7 @@ data class XShareUiState(
     val connectedPeer: ConnectedPeerUiModel? = null,
     val isConnecting: Boolean = false,
     val stagedPaths: List<String> = emptyList(),
+    val recentFiles: List<LocalFileUiModel> = emptyList(),
     val pendingOffer: IncomingOfferUiModel? = null,
     val activeTransfers: Map<String, TransferProgressUiModel> = emptyMap(),
     val history: List<HistoryItemUiModel> = emptyList(),
@@ -99,6 +107,7 @@ class XShareViewModel(app: Application) : AndroidViewModel(app), XShareEventList
     private var nativeHandle: Long = 0L
     private lateinit var bleManager: BleDiscoveryManager
     private lateinit var wifiManager: WifiDiscoveryManager
+    private var resolvedDownloadDir: File? = null
 
     fun initializeEngine() {
         if (nativeHandle != 0L) return
@@ -113,6 +122,8 @@ class XShareViewModel(app: Application) : AndroidViewModel(app), XShareEventList
         } else {
             File(ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "XShare").apply { mkdirs() }
         }
+        resolvedDownloadDir = downloadsDir
+        refreshRecentFiles()
 
         val configJson = JSONObject().apply {
             put("device_name", _state.value.deviceName)
@@ -326,6 +337,35 @@ class XShareViewModel(app: Application) : AndroidViewModel(app), XShareEventList
 
     fun clearStagedFiles() {
         _state.update { it.copy(stagedPaths = emptyList()) }
+    }
+
+    fun stageAndQuickShareFile(path: String) {
+        val cur = _state.value
+        val file = File(path)
+        if (!file.exists()) return
+        val updatedStaged = (cur.stagedPaths + path).distinct()
+        _state.update { it.copy(stagedPaths = updatedStaged) }
+        val target = cur.connectedPeer
+        if (target != null && nativeHandle != 0L) {
+            sendStagedFiles()
+        } else {
+            _state.update {
+                it.copy(statusBanner = "Staged ${file.name}. Tap a Nearby Device and enter its 4-digit PIN to send.")
+            }
+        }
+    }
+
+    fun refreshRecentFiles() {
+        val dir = resolvedDownloadDir ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val files = dir.walkTopDown()
+                .filter { it.isFile && !it.name.endsWith(".xsharepart") && !it.name.endsWith(".xsharestate") }
+                .sortedByDescending { it.lastModified() }
+                .take(40)
+                .map { LocalFileUiModel(it.name, it.absolutePath, it.length(), it.lastModified()) }
+                .toList()
+            _state.update { it.copy(recentFiles = files) }
+        }
     }
 
     fun sendStagedFiles() {
@@ -551,6 +591,7 @@ class XShareViewModel(app: Application) : AndroidViewModel(app), XShareEventList
                         history = updatedHist
                     )
                 }
+                refreshRecentFiles()
             }
             "TransferFailed" -> {
                 val tid = root.optString("transfer_id_hex")
