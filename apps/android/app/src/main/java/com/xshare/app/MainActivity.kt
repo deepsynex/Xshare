@@ -50,6 +50,7 @@ class MainActivity : ComponentActivity() {
                 XShareAppShell(
                     state = state,
                     onRefreshDiscovery = viewModel::refreshDiscovery,
+                    onRegeneratePin = viewModel::regeneratePairPin,
                     onConnectPeer = viewModel::connectPeer,
                     onDisconnectPeer = viewModel::disconnectPeer,
                     onConnectManualIp = viewModel::addManualPeerAndConnect,

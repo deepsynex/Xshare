@@ -11,6 +11,9 @@ public enum XspConstants {
     public static let tcpPort: UInt16 = 48556
     public static let multicastGroupV4 = "239.255.78.83"
     public static let bleServiceUUID = "78535031-5853-4841-5245-303030303031"
+    public static let bleRxCharUUID = "78535031-5853-4841-5245-303030303032"
+    public static let bleTxCharUUID = "78535031-5853-4841-5245-303030303033"
+    public static let bleInfoCharUUID = "78535031-5853-4841-5245-303030303034"
     public static let alpn = "xsp/1"
 
     public static let flagAckRequested: UInt16 = 0x0001
@@ -227,6 +230,46 @@ public struct HelloPayload: Equatable, Sendable {
     public let x25519Ephemeral32: Data
     public let ed25519Pubkey32: Data
     public let signature64: Data
+}
+
+public struct PairRequestPayload: Equatable, Sendable {
+    public let pairingId: Data
+    public let sasCommitmentSha256: Data
+    public let initiatorNonce: Data
+    public let signature64: Data
+
+    public init(pairingId: Data, sasCommitmentSha256: Data, initiatorNonce: Data, signature64: Data) {
+        self.pairingId = pairingId
+        self.sasCommitmentSha256 = sasCommitmentSha256
+        self.initiatorNonce = initiatorNonce
+        self.signature64 = signature64
+    }
+}
+
+public struct PairVerifyPayload: Equatable, Sendable {
+    public let pairingId: Data
+    public let responderNonce: Data
+    public let userConfirmed: Bool
+    public let signature64: Data
+
+    public init(pairingId: Data, responderNonce: Data, userConfirmed: Bool, signature64: Data) {
+        self.pairingId = pairingId
+        self.responderNonce = responderNonce
+        self.userConfirmed = userConfirmed
+        self.signature64 = signature64
+    }
+}
+
+public struct PairCompletePayload: Equatable, Sendable {
+    public let pairingId: Data
+    public let status: UInt8
+    public let trusted: Bool
+
+    public init(pairingId: Data, status: UInt8, trusted: Bool) {
+        self.pairingId = pairingId
+        self.status = status
+        self.trusted = trusted
+    }
 }
 
 public struct FileOfferEntry: Identifiable, Equatable, Sendable {
@@ -570,6 +613,61 @@ public enum XspCodec {
             errorCode: try r.readU16(),
             fatal: try r.readU8() != 0,
             message: try r.readStr16()
+        )
+    }
+
+    public static func encodePairRequest(_ p: PairRequestPayload) -> Data {
+        var out = Data(capacity: 144)
+        out.append(p.pairingId.prefix(16).padded(to: 16))
+        out.append(p.sasCommitmentSha256.prefix(32).padded(to: 32))
+        out.append(p.initiatorNonce.prefix(32).padded(to: 32))
+        out.append(p.signature64.prefix(64).padded(to: 64))
+        return out
+    }
+
+    public static func decodePairRequest(_ buf: Data) throws -> PairRequestPayload {
+        var r = ByteReader(buf)
+        return PairRequestPayload(
+            pairingId: try r.readBytes(16),
+            sasCommitmentSha256: try r.readBytes(32),
+            initiatorNonce: try r.readBytes(32),
+            signature64: try r.readBytes(64)
+        )
+    }
+
+    public static func encodePairVerify(_ p: PairVerifyPayload) -> Data {
+        var out = Data(capacity: 113)
+        out.append(p.pairingId.prefix(16).padded(to: 16))
+        out.append(p.responderNonce.prefix(32).padded(to: 32))
+        out.append(p.userConfirmed ? 1 : 0)
+        out.append(p.signature64.prefix(64).padded(to: 64))
+        return out
+    }
+
+    public static func decodePairVerify(_ buf: Data) throws -> PairVerifyPayload {
+        var r = ByteReader(buf)
+        return PairVerifyPayload(
+            pairingId: try r.readBytes(16),
+            responderNonce: try r.readBytes(32),
+            userConfirmed: try r.readU8() != 0,
+            signature64: try r.readBytes(64)
+        )
+    }
+
+    public static func encodePairComplete(_ p: PairCompletePayload) -> Data {
+        var out = Data(capacity: 18)
+        out.append(p.pairingId.prefix(16).padded(to: 16))
+        out.append(p.status)
+        out.append(p.trusted ? 1 : 0)
+        return out
+    }
+
+    public static func decodePairComplete(_ buf: Data) throws -> PairCompletePayload {
+        var r = ByteReader(buf)
+        return PairCompletePayload(
+            pairingId: try r.readBytes(16),
+            status: try r.readU8(),
+            trusted: try r.readU8() != 0
         )
     }
 }

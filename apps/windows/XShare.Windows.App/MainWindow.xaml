@@ -86,6 +86,13 @@
                                 <StackPanel Grid.Column="0" Spacing="4">
                                     <TextBlock x:Name="YourDeviceSummaryText" Text="Your Device: Windows PC" FontSize="16" FontWeight="SemiBold" Foreground="#F8FAFC" />
                                     <TextBlock x:Name="YourEndpointSummaryText" Text="Scanning Wi-Fi &amp; Bluetooth for other XShare devices..." FontSize="12" Foreground="#38BDF8" TextWrapping="Wrap" />
+                                    <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,6,0,0" VerticalAlignment="Center">
+                                        <Border Background="#172554" BorderBrush="#3B82F6" BorderThickness="1" CornerRadius="8" Padding="12,5">
+                                            <TextBlock x:Name="YourPairPinText" Text="Pair PIN: ----" FontSize="15" FontWeight="Bold" Foreground="#93C5FD" CharacterSpacing="120" />
+                                        </Border>
+                                        <Button Content="New PIN" Padding="10,5" CornerRadius="8" Click="RegeneratePin_Click" />
+                                        <TextBlock Text="Share this 4-digit PIN with peers connecting to this PC" FontSize="11" Foreground="#94A3B8" VerticalAlignment="Center" TextWrapping="Wrap" />
+                                    </StackPanel>
                                 </StackPanel>
                                 <Button Grid.Column="1" Content="Refresh Devices" Padding="14,8" CornerRadius="10" VerticalAlignment="Center" Click="Refresh_Click" />
                             </Grid>

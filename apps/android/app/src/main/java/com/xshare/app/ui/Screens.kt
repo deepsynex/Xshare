@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
@@ -16,7 +17,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.xshare.app.ui.theme.*
 
 enum class XShareTab(val label: String) {
@@ -30,9 +33,10 @@ enum class XShareTab(val label: String) {
 fun XShareAppShell(
     state: XShareUiState,
     onRefreshDiscovery: () -> Unit,
-    onConnectPeer: (String) -> Unit,
+    onRegeneratePin: () -> Unit,
+    onConnectPeer: (String, String) -> Unit,
     onDisconnectPeer: () -> Unit,
-    onConnectManualIp: (String) -> Unit,
+    onConnectManualIp: (String, String) -> Unit,
     onPickFiles: () -> Unit,
     onPickFolder: () -> Unit,
     onClearStaged: () -> Unit,
@@ -44,6 +48,10 @@ fun XShareAppShell(
 ) {
     var activeTab by remember { mutableStateOf(XShareTab.Connect) }
     var lastConnectedId by remember { mutableStateOf<String?>(null) }
+    var pinPromptTitle by remember { mutableStateOf<String?>(null) }
+    var pinPromptPeerId by remember { mutableStateOf<String?>(null) }
+    var pinPromptManualIp by remember { mutableStateOf<String?>(null) }
+    var pinInput by remember { mutableStateOf("") }
 
     LaunchedEffect(state.connectedPeer?.deviceIdHex) {
         val currentId = state.connectedPeer?.deviceIdHex
@@ -88,9 +96,20 @@ fun XShareAppShell(
                     XShareTab.Connect -> ConnectDeviceScreen(
                         state = state,
                         onRefresh = onRefreshDiscovery,
-                        onConnectPeer = onConnectPeer,
+                        onRegeneratePin = onRegeneratePin,
+                        onRequestConnectPeer = { idHex, name ->
+                            pinPromptTitle = name
+                            pinPromptPeerId = idHex
+                            pinPromptManualIp = null
+                            pinInput = ""
+                        },
                         onDisconnectPeer = onDisconnectPeer,
-                        onConnectManualIp = onConnectManualIp,
+                        onRequestManualIp = { ip ->
+                            pinPromptTitle = ip
+                            pinPromptPeerId = null
+                            pinPromptManualIp = ip
+                            pinInput = ""
+                        },
                         onGoToShare = { activeTab = XShareTab.Share }
                     )
                     XShareTab.Share -> ShareWorkspaceScreen(
@@ -128,6 +147,50 @@ fun XShareAppShell(
             },
             dismissButton = {
                 OutlinedButton(onClick = { onRespondOffer(false) }) { Text("Reject") }
+            }
+        )
+    }
+
+    pinPromptTitle?.let { targetName ->
+        AlertDialog(
+            onDismissRequest = { pinPromptTitle = null },
+            containerColor = XShareSurface,
+            title = { Text("4-Digit P2P Pair PIN", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Enter the 4-digit PIN shown on $targetName to authenticate this connection:",
+                        color = XShareTextPrimary
+                    )
+                    OutlinedTextField(
+                        value = pinInput,
+                        onValueChange = { raw ->
+                            pinInput = raw.filter { it.isDigit() }.take(4)
+                        },
+                        label = { Text("4-Digit PIN") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = pinInput.length == 4,
+                    onClick = {
+                        val pin = pinInput
+                        val pid = pinPromptPeerId
+                        val mip = pinPromptManualIp
+                        pinPromptTitle = null
+                        if (pid != null) onConnectPeer(pid, pin)
+                        else if (mip != null) onConnectManualIp(mip, pin)
+                    }
+                ) {
+                    Text("Verify & Connect")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { pinPromptTitle = null }) { Text("Cancel") }
             }
         )
     }
@@ -179,9 +242,10 @@ private fun ConnectionStatusBanner(
 private fun ConnectDeviceScreen(
     state: XShareUiState,
     onRefresh: () -> Unit,
-    onConnectPeer: (String) -> Unit,
+    onRegeneratePin: () -> Unit,
+    onRequestConnectPeer: (String, String) -> Unit,
     onDisconnectPeer: () -> Unit,
-    onConnectManualIp: (String) -> Unit,
+    onRequestManualIp: (String) -> Unit,
     onGoToShare: () -> Unit
 ) {
     var manualIp by remember { mutableStateOf("") }
@@ -193,13 +257,32 @@ private fun ConnectDeviceScreen(
                 .background(XShareAccentGradient)
                 .padding(16.dp)
         ) {
-            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("Your Device: ${state.deviceName}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = Color.White)
-                    Text("IP: ${state.localIp} • BLE: ${if (state.bleAvailable) "Active" else "Off"}", style = MaterialTheme.typography.labelMedium, color = Color.White.copy(alpha = 0.85f))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("Your Device: ${state.deviceName}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = Color.White)
+                        Text("IP: ${state.localIp} • BLE: ${if (state.bleAvailable) "Active" else "Off"}", style = MaterialTheme.typography.labelMedium, color = Color.White.copy(alpha = 0.85f))
+                    }
+                    IconButton(onClick = onRefresh) {
+                        Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = Color.White)
+                    }
                 }
-                IconButton(onClick = onRefresh) {
-                    Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = Color.White)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0x40000000))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column {
+                        Text("YOUR 4-DIGIT PAIR PIN", style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.78f))
+                        Text(state.pairingPin, fontSize = 22.sp, letterSpacing = 4.sp, fontWeight = FontWeight.ExtraBold, color = Color.White)
+                    }
+                    FilledTonalButton(onClick = onRegeneratePin) {
+                        Text("New PIN")
+                    }
                 }
             }
         }
@@ -220,7 +303,7 @@ private fun ConnectDeviceScreen(
         if (state.peers.isEmpty()) {
             Card(colors = CardDefaults.cardColors(containerColor = XShareSurface), shape = RoundedCornerShape(16.dp)) {
                 Text(
-                    "Searching for other XShare devices over Wi-Fi & BLE (your own device is automatically excluded). If your router blocks discovery, enter the peer IP below:",
+                    "Searching for nearby XShare devices via Bluetooth BLE (works even with Wi-Fi OFF) and local Wi-Fi. Your own device is hidden.",
                     color = XShareTextMuted,
                     modifier = Modifier.padding(14.dp)
                 )
@@ -233,7 +316,7 @@ private fun ConnectDeviceScreen(
                         peer = peer,
                         isConnected = isConnected,
                         isBusy = state.isConnecting,
-                        onConnect = { onConnectPeer(peer.deviceIdHex) },
+                        onConnect = { onRequestConnectPeer(peer.deviceIdHex, peer.name) },
                         onDisconnect = onDisconnectPeer
                     )
                 }
@@ -249,7 +332,7 @@ private fun ConnectDeviceScreen(
                 modifier = Modifier.weight(1f)
             )
             Button(
-                onClick = { if (manualIp.isNotBlank()) { onConnectManualIp(manualIp); manualIp = "" } },
+                onClick = { if (manualIp.isNotBlank()) { onRequestManualIp(manualIp); manualIp = "" } },
                 enabled = !state.isConnecting && manualIp.isNotBlank()
             ) {
                 Text("Connect")

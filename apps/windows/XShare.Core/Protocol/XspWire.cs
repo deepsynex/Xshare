@@ -200,6 +200,23 @@ public sealed record HelloPayload(
     byte[] Ed25519Pubkey32,
     byte[] Signature64);
 
+public sealed record PairRequestPayload(
+    byte[] PairingId,
+    byte[] SasCommitmentSha256,
+    byte[] InitiatorNonce,
+    byte[] Signature);
+
+public sealed record PairVerifyPayload(
+    byte[] PairingId,
+    byte[] ResponderNonce,
+    bool UserConfirmed,
+    byte[] Signature);
+
+public sealed record PairCompletePayload(
+    byte[] PairingId,
+    byte Status,
+    bool Trusted);
+
 public sealed record FileOfferEntry(
     uint FileId,
     ulong SizeBytes,
@@ -311,6 +328,55 @@ public static class XspCodec
         byte[] epub = buf.Slice(pos, 32).ToArray(); pos += 32;
         byte[] sig = buf.Slice(pos, 64).ToArray();
         return new HelloPayload(minV, maxV, selV, mask, streams, chunk, nonce, xpub, epub, sig);
+    }
+
+    public static byte[] EncodePairRequest(PairRequestPayload p)
+    {
+        var outBuf = new byte[144];
+        p.PairingId.AsSpan(0, 16).CopyTo(outBuf.AsSpan(0, 16));
+        p.SasCommitmentSha256.AsSpan(0, 32).CopyTo(outBuf.AsSpan(16, 32));
+        p.InitiatorNonce.AsSpan(0, 32).CopyTo(outBuf.AsSpan(48, 32));
+        p.Signature.AsSpan(0, 64).CopyTo(outBuf.AsSpan(80, 64));
+        return outBuf;
+    }
+
+    public static PairRequestPayload DecodePairRequest(ReadOnlySpan<byte> buf)
+    {
+        if (buf.Length < 144) throw new InvalidDataException("Truncated PairRequest.");
+        return new PairRequestPayload(
+            buf[..16].ToArray(),
+            buf.Slice(16, 32).ToArray(),
+            buf.Slice(48, 32).ToArray(),
+            buf.Slice(80, 64).ToArray());
+    }
+
+    public static byte[] EncodePairVerify(PairVerifyPayload p)
+    {
+        var outBuf = new byte[113];
+        p.PairingId.AsSpan(0, 16).CopyTo(outBuf.AsSpan(0, 16));
+        p.ResponderNonce.AsSpan(0, 32).CopyTo(outBuf.AsSpan(16, 32));
+        outBuf[48] = p.UserConfirmed ? (byte)1 : (byte)0;
+        p.Signature.AsSpan(0, 64).CopyTo(outBuf.AsSpan(49, 64));
+        return outBuf;
+    }
+
+    public static PairVerifyPayload DecodePairVerify(ReadOnlySpan<byte> buf)
+    {
+        if (buf.Length < 113) throw new InvalidDataException("Truncated PairVerify.");
+        return new PairVerifyPayload(
+            buf[..16].ToArray(),
+            buf.Slice(16, 32).ToArray(),
+            buf[48] != 0,
+            buf.Slice(49, 64).ToArray());
+    }
+
+    public static byte[] EncodePairComplete(PairCompletePayload p) =>
+        [.. p.PairingId.AsSpan(0, 16), p.Status, p.Trusted ? (byte)1 : (byte)0];
+
+    public static PairCompletePayload DecodePairComplete(ReadOnlySpan<byte> buf)
+    {
+        if (buf.Length < 18) throw new InvalidDataException("Truncated PairComplete.");
+        return new PairCompletePayload(buf[..16].ToArray(), buf[16], buf[17] != 0);
     }
 
     public static byte[] EncodeTransferOffer(TransferOfferPayload o)

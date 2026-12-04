@@ -90,6 +90,59 @@ public static class SasPairing
     }
 }
 
+public static class PinPairing
+{
+    public static string GeneratePin4Digit() =>
+        RandomNumberGenerator.GetInt32(0, 10_000).ToString("D4");
+
+    public static bool IsValidPin4Digit(string? pin) =>
+        pin is { Length: 4 } && pin.All(char.IsAsciiDigit);
+
+    public static byte[] ComputePinCommitment(
+        ReadOnlySpan<byte> sharedSecret,
+        ReadOnlySpan<byte> clientNonce,
+        ReadOnlySpan<byte> serverNonce,
+        string pin4Digit)
+    {
+        byte[] pinBytes = Encoding.UTF8.GetBytes(pin4Digit);
+        byte[] buf = new byte[8 + 32 + 32 + 32 + pinBytes.Length];
+        "XSP1-PIN"u8.CopyTo(buf);
+        sharedSecret[..32].CopyTo(buf.AsSpan(8));
+        clientNonce[..32].CopyTo(buf.AsSpan(40));
+        serverNonce[..32].CopyTo(buf.AsSpan(72));
+        pinBytes.CopyTo(buf.AsSpan(104));
+        return SHA256.HashData(buf);
+    }
+
+    public static byte[] BuildPairRequestTranscript(
+        ReadOnlySpan<byte> pairingId,
+        ReadOnlySpan<byte> commitment,
+        ReadOnlySpan<byte> initiatorNonce)
+    {
+        byte[] buf = new byte[92];
+        "XSP1-PAIRREQ"u8.CopyTo(buf);
+        pairingId[..16].CopyTo(buf.AsSpan(12));
+        commitment[..32].CopyTo(buf.AsSpan(28));
+        initiatorNonce[..32].CopyTo(buf.AsSpan(60));
+        return buf;
+    }
+
+    public static byte[] SignPairRequest(
+        DeviceIdentity identity,
+        ReadOnlySpan<byte> pairingId,
+        ReadOnlySpan<byte> commitment,
+        ReadOnlySpan<byte> initiatorNonce) =>
+        identity.SignHelloTranscript(BuildPairRequestTranscript(pairingId, commitment, initiatorNonce));
+
+    public static bool VerifyPairRequestSignature(
+        ReadOnlySpan<byte> peerEdPubkey,
+        byte[] pairingId,
+        byte[] commitment,
+        byte[] initiatorNonce,
+        byte[] signature) =>
+        Ed25519.Verify(peerEdPubkey, BuildPairRequestTranscript(pairingId, commitment, initiatorNonce), signature);
+}
+
 public static class PathGuard
 {
     private static readonly HashSet<string> WindowsReserved = new(StringComparer.OrdinalIgnoreCase)

@@ -62,10 +62,17 @@ public sealed partial class MainWindow : Window
 
         DeviceNameTextBox.Text = _engine.DeviceName;
         YourDeviceSummaryText.Text = $"Your Device: {_engine.DeviceName}";
+        YourPairPinText.Text = $"Pair PIN: {_engine.PairingPin}";
         DownloadFolderText.Text = downloadDir;
         ReceiveFolderSummary.Text = $"Saves to: {downloadDir}";
         _uiReady = true;
 
+        _engine.BleBridge = _wireless;
+        _wireless.OnIncomingBleSession += session => _ = _engine.AcceptIncomingExternalSessionAsync(session);
+        _engine.OnPairingPinChanged += pin => DispatcherQueue.TryEnqueue(() =>
+        {
+            YourPairPinText.Text = $"Pair PIN: {pin}";
+        });
         _engine.OnIncomingOfferApproval = PromptUserConsentAsync;
         _engine.OnProgress += HandleProgress;
         _engine.OnTransferCompleted += HandleCompleted;
@@ -109,27 +116,35 @@ public sealed partial class MainWindow : Window
             _wireless.OnBlePeerDiscovered += b =>
             {
                 if (b.DeviceIdPrefixHex.Equals(myPrefix, StringComparison.OrdinalIgnoreCase)) return;
-                if (b.Ipv4 != null && b.Port > 0 && IPAddress.TryParse(b.Ipv4, out var ip))
-                {
-                    if (_engine.Discovery.IsSelfPeer([], b.DeviceIdPrefixHex, ip, b.Port, 48556)) return;
-                    string paddedHex = b.DeviceIdPrefixHex.PadRight(32, '0');
-                    var idBytes = Convert.FromHexString(paddedHex);
-                    _engine.Discovery.InjectDirectPeer(new DiscoveredPeer(
-                        idBytes, paddedHex, $"BLE Device ({b.DeviceIdPrefixHex[..6]})", b.OsType.ToString(),
-                        b.OsType, ip, b.Port, 48556, 8, XspConstants.DefaultChunkSize,
-                        DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), false, IsVerified: false));
-                }
+                IPAddress ip = IPAddress.None;
+                bool hasIp = b.Ipv4 != null && b.Port > 0 && IPAddress.TryParse(b.Ipv4, out ip!);
+                if (!hasIp) ip = IPAddress.None;
+                if (hasIp && _engine.Discovery.IsSelfPeer([], b.DeviceIdPrefixHex, ip, b.Port, 48556)) return;
+
+                string paddedHex = b.DeviceIdPrefixHex.PadRight(32, '0');
+                var idBytes = Convert.FromHexString(paddedHex);
+                string bleHex = b.BluetoothAddress.ToString("X12");
+                string displayName = !string.IsNullOrWhiteSpace(b.LocalName)
+                    ? b.LocalName!
+                    : (hasIp ? $"BLE Device ({b.DeviceIdPrefixHex[..6]})" : $"Offline BLE ({b.DeviceIdPrefixHex[..6]})");
+                string model = hasIp ? b.OsType.ToString() : "Bluetooth BLE (Offline P2P)";
+
+                _engine.Discovery.InjectDirectPeer(new DiscoveredPeer(
+                    idBytes, paddedHex, displayName, model,
+                    b.OsType, ip, b.Port, 48556, 8, XspConstants.DefaultChunkSize,
+                    DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), false, IsVerified: false, BleAddress: bleHex));
             };
-            await _wireless.StartAsync(_engine.Identity.DeviceId, _engine.QuicPort);
+            await _wireless.StartAsync(_engine.Identity.DeviceId, _engine.QuicPort, _engine.DeviceName);
 
             DispatcherQueue.TryEnqueue(() =>
             {
                 string ips = string.Join(", ", GetLocalLanIps());
-                if (string.IsNullOrEmpty(ips)) ips = "127.0.0.1";
-                DeviceStatusText.Text = $"{_engine.DeviceName}\nIP: {ips}";
+                if (string.IsNullOrEmpty(ips)) ips = "Offline (BLE P2P Only)";
+                DeviceStatusText.Text = $"{_engine.DeviceName}\nIP: {ips}\nPIN: {_engine.PairingPin}";
+                YourPairPinText.Text = $"Pair PIN: {_engine.PairingPin}";
                 YourDeviceSummaryText.Text = $"Your Device: {_engine.DeviceName} (Hidden from discovery)";
-                YourEndpointSummaryText.Text = $"IP: {ips} • QUIC :{_engine.QuicPort} • TLS :{_engine.TcpPort} • BLE={(_wireless.BlePeripheralSupported ? "Active" : "Scan")}";
-                BannerText.Text = $"Ready on {ips} • QUIC :{_engine.QuicPort} • TCP+TLS :{_engine.TcpPort}";
+                YourEndpointSummaryText.Text = $"IP: {ips} • QUIC :{_engine.QuicPort} • BLE GATT={(_wireless.BleGattServerActive ? "Ready" : "Scan")}";
+                BannerText.Text = $"Ready ({ips}) • Wi-Fi + Offline BLE P2P • Pair PIN: {_engine.PairingPin}";
                 RefreshConnectionUi();
                 RefreshPeersUi();
             });
@@ -199,11 +214,14 @@ public sealed partial class MainWindow : Window
                                peer.DeviceIdHex.Equals(connectedId, StringComparison.OrdinalIgnoreCase);
             string trustLabel = _engine.TrustedDeviceIdsHex.Contains(peer.DeviceIdHex) ? " • Trusted" : "";
             string verifiedLabel = peer.IsVerified ? " • Verified XSP" : "";
+            string endpointLabel = peer.Address.Equals(IPAddress.None) || peer.Address.Equals(IPAddress.Any)
+                ? $"Bluetooth BLE {(peer.BleAddress ?? "")}"
+                : $"{peer.Address}:{peer.QuicPort}";
             rows.Add(new PeerListItem
             {
                 DeviceIdHex = peer.DeviceIdHex,
                 Title = $"{peer.DeviceName} ({peer.OsType})",
-                Subtitle = $"{peer.Address}:{peer.QuicPort}{verifiedLabel}{trustLabel}",
+                Subtitle = $"{endpointLabel}{verifiedLabel}{trustLabel}",
                 ActionLabel = isConnected ? "Disconnect" : "Connect",
                 ActionBrush = isConnected ? greenBrush : blueBrush
             });
@@ -228,14 +246,62 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void RegeneratePin_Click(object sender, RoutedEventArgs e)
+    {
+        string pin = _engine.RegeneratePairingPin();
+        YourPairPinText.Text = $"Pair PIN: {pin}";
+        DiscoveryActionFeedback.Text = $"Generated new 4-digit P2P pairing PIN: {pin}";
+    }
+
+    private async Task<string?> PromptFor4DigitPinAsync(DiscoveredPeer peer)
+    {
+        var pinBox = new TextBox
+        {
+            PlaceholderText = "Enter 4-digit PIN (e.g. 4829)",
+            MaxLength = 4,
+            Width = 220,
+            FontSize = 20
+        };
+        var panel = new StackPanel { Spacing = 10 };
+        panel.Children.Add(new TextBlock
+        {
+            Text = $"Enter the 4-digit Pairing PIN shown on {peer.DeviceName}:",
+            TextWrapping = TextWrapping.Wrap
+        });
+        panel.Children.Add(pinBox);
+
+        var dlg = new ContentDialog
+        {
+            Title = "4-Digit PIN Handshake",
+            Content = panel,
+            PrimaryButtonText = "Verify & Connect",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = Content.XamlRoot
+        };
+        var res = await dlg.ShowAsync();
+        if (res != ContentDialogResult.Primary) return null;
+        string entered = pinBox.Text.Trim();
+        if (!PinPairing.IsValidPin4Digit(entered))
+        {
+            DiscoveryActionFeedback.Text = "Please enter a valid 4-digit numeric PIN (0000-9999).";
+            return null;
+        }
+        return entered;
+    }
+
     private async Task ConnectAndOpenShareAsync(DiscoveredPeer peer)
     {
         if (_isConnecting) return;
+        string? pin = await PromptFor4DigitPinAsync(peer);
+        if (pin == null) return;
+
         _isConnecting = true;
-        DiscoveryActionFeedback.Text = $"Connecting to {peer.DeviceName} ({peer.Address})...";
+        string ep = peer.Address.Equals(IPAddress.None) ? $"BLE {peer.BleAddress}" : peer.Address.ToString();
+        DiscoveryActionFeedback.Text = $"Verifying 4-digit PIN with {peer.DeviceName} ({ep})...";
         try
         {
-            var conn = await _engine.ConnectToPeerAsync(peer, preferQuic: _preferQuic);
+            var conn = await _engine.ConnectToPeerAsync(peer, pin, preferQuic: _preferQuic);
             DiscoveryActionFeedback.Text = $"Connected to {conn.Peer.DeviceName} • Code {conn.SasCode}";
             RefreshConnectionUi();
             RefreshPeersUi();

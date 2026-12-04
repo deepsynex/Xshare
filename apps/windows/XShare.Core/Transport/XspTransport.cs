@@ -1,3 +1,4 @@
+using System.IO.Pipelines;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
@@ -20,8 +21,133 @@ public interface IXspSession : IAsyncDisposable
     bool SupportsParallelStreams { get; }
     string TransportLabel { get; }
     IPEndPoint? RemoteEndPoint { get; }
+    string? BleAddress => null;
     Task<IXspStream> OpenStreamAsync(CancellationToken ct = default);
     Task<IXspStream> AcceptStreamAsync(CancellationToken ct = default);
+}
+
+public interface IBleGattTransportBridge
+{
+    Task<IXspSession> ConnectClientAsync(string bleAddress, CancellationToken ct = default);
+}
+
+/// <summary>
+/// Full-duplex stream backed by two async System.IO.Pipelines for WinRT BLE GATT & offline P2P tests.
+/// </summary>
+public sealed class DuplexPipeStream : Stream
+{
+    private readonly Stream _readStream;
+    private readonly Stream _writeStream;
+    private readonly Action? _onDispose;
+    private int _disposed;
+
+    private DuplexPipeStream(Stream readStream, Stream writeStream, Action? onDispose = null)
+    {
+        _readStream = readStream;
+        _writeStream = writeStream;
+        _onDispose = onDispose;
+    }
+
+    public static (DuplexPipeStream Client, DuplexPipeStream Server) CreatePair(Action? onClientClose = null, Action? onServerClose = null)
+    {
+        var aToB = new Pipe();
+        var bToA = new Pipe();
+        var client = new DuplexPipeStream(bToA.Reader.AsStream(), aToB.Writer.AsStream(), onClientClose);
+        var server = new DuplexPipeStream(aToB.Reader.AsStream(), bToA.Writer.AsStream(), onServerClose);
+        return (client, server);
+    }
+
+    public static (DuplexPipeStream Stream, Func<ReadOnlyMemory<byte>, Task> PushInboundAsync, Func<byte[], CancellationToken, Task<int>> PullOutboundAsync, Action CompleteInbound) CreateBridgedEndpoint(Action? onDispose = null)
+    {
+        var inbound = new Pipe();
+        var outbound = new Pipe();
+        var inReader = inbound.Reader.AsStream();
+        var inWriter = inbound.Writer;
+        var outWriter = outbound.Writer.AsStream();
+        var outReader = outbound.Reader.AsStream();
+
+        var stream = new DuplexPipeStream(inReader, outWriter, () =>
+        {
+            try { inWriter.Complete(); } catch { }
+            try { outbound.Writer.Complete(); } catch { }
+            onDispose?.Invoke();
+        });
+
+        async Task PushInboundAsync(ReadOnlyMemory<byte> data)
+        {
+            await inWriter.WriteAsync(data);
+            await inWriter.FlushAsync();
+        }
+
+        Task<int> PullOutboundAsync(byte[] buf, CancellationToken ct) =>
+            outReader.ReadAsync(buf, 0, buf.Length, ct);
+
+        void CompleteInbound()
+        {
+            try { inWriter.Complete(); } catch { }
+            try { outbound.Reader.Complete(); } catch { }
+        }
+
+        return (stream, PushInboundAsync, PullOutboundAsync, CompleteInbound);
+    }
+
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => true;
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+    public override void Flush() => _writeStream.Flush();
+    public override Task FlushAsync(CancellationToken ct) => _writeStream.FlushAsync(ct);
+    public override int Read(byte[] buffer, int offset, int count) => _readStream.Read(buffer, offset, count);
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct) => _readStream.ReadAsync(buffer, offset, count, ct);
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default) => _readStream.ReadAsync(buffer, ct);
+    public override void Write(byte[] buffer, int offset, int count) => _writeStream.Write(buffer, offset, count);
+    public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken ct) => _writeStream.WriteAsync(buffer, offset, count, ct);
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default) => _writeStream.WriteAsync(buffer, ct);
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+
+    protected override void Dispose(bool disposing)
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0 && disposing)
+        {
+            try { _writeStream.Dispose(); } catch { }
+            try { _readStream.Dispose(); } catch { }
+            _onDispose?.Invoke();
+        }
+        base.Dispose(disposing);
+    }
+
+    public override async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            try { await _writeStream.DisposeAsync(); } catch { }
+            try { await _readStream.DisposeAsync(); } catch { }
+            _onDispose?.Invoke();
+        }
+        await base.DisposeAsync();
+    }
+}
+
+public sealed class BleGattXspSession(Stream duplex, string bleAddress) : IXspSession
+{
+    private int _claimed;
+    public bool SupportsParallelStreams => false;
+    public string TransportLabel => "Bluetooth BLE (Offline P2P)";
+    public IPEndPoint? RemoteEndPoint => null;
+    public string? BleAddress => bleAddress;
+
+    public Task<IXspStream> OpenStreamAsync(CancellationToken ct = default)
+    {
+        if (Interlocked.Exchange(ref _claimed, 1) != 0)
+            throw new InvalidOperationException("Single BLE GATT stream already claimed.");
+        return Task.FromResult<IXspStream>(new ManagedStreamWrapper(duplex));
+    }
+
+    public Task<IXspStream> AcceptStreamAsync(CancellationToken ct = default) => OpenStreamAsync(ct);
+
+    public ValueTask DisposeAsync() => duplex.DisposeAsync();
 }
 
 internal sealed class ManagedStreamWrapper(Stream inner, Func<ValueTask>? extraDispose = null) : IXspStream

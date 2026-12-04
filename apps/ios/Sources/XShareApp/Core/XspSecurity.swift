@@ -123,6 +123,80 @@ public enum XspSasPairing {
     }
 }
 
+public enum XspPinPairing {
+    public static func generatePin4Digit() -> String {
+        String(format: "%04u", UInt32.random(in: 0..<10_000))
+    }
+
+    public static func isValidPin4Digit(_ pin: String) -> Bool {
+        pin.count == 4 && pin.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    public static func computePinCommitment(
+        sharedSecret: Data,
+        clientNonce: Data,
+        serverNonce: Data,
+        pin4Digit: String
+    ) -> Data {
+        var buf = Data("XSP1-PIN".utf8)
+        buf.append(sharedSecret.prefix(32).padded(to: 32))
+        buf.append(clientNonce.prefix(32).padded(to: 32))
+        buf.append(serverNonce.prefix(32).padded(to: 32))
+        buf.append(Data(pin4Digit.utf8))
+        return Data(SHA256.hash(data: buf))
+    }
+
+    public static func pairRequestTranscript(
+        pairingId: Data,
+        commitment: Data,
+        initiatorNonce: Data
+    ) -> Data {
+        var buf = Data("XSP1-PAIRREQ".utf8)
+        buf.append(pairingId.prefix(16).padded(to: 16))
+        buf.append(commitment.prefix(32).padded(to: 32))
+        buf.append(initiatorNonce.prefix(32).padded(to: 32))
+        return buf
+    }
+
+    public static func signPairRequest(
+        identity: XspDeviceIdentity,
+        pairingId: Data,
+        commitment: Data,
+        initiatorNonce: Data
+    ) throws -> Data {
+        let msg = pairRequestTranscript(
+            pairingId: pairingId,
+            commitment: commitment,
+            initiatorNonce: initiatorNonce
+        )
+        return try identity.signingKey.signature(for: msg)
+    }
+
+    public static func verifyPairRequestSignature(
+        peerEdPubkey: Data,
+        req: PairRequestPayload
+    ) -> Bool {
+        guard let pub = try? Curve25519.Signing.PublicKey(rawRepresentation: peerEdPubkey) else {
+            return false
+        }
+        let msg = pairRequestTranscript(
+            pairingId: req.pairingId,
+            commitment: req.sasCommitmentSha256,
+            initiatorNonce: req.initiatorNonce
+        )
+        return pub.isValidSignature(req.signature64, for: msg)
+    }
+
+    public static func constantTimeEquals(_ a: Data, _ b: Data) -> Bool {
+        guard a.count == b.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<a.count {
+            diff |= a[a.startIndex + i] ^ b[b.startIndex + i]
+        }
+        return diff == 0
+    }
+}
+
 public enum XspPathGuard {
     private static let windowsReserved: Set<String> = [
         "CON", "PRN", "AUX", "NUL",

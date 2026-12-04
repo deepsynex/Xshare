@@ -20,7 +20,8 @@ public sealed record DiscoveredPeer(
     uint MaxChunkSize,
     long LastSeenMs,
     bool Trusted,
-    bool IsVerified = false);
+    bool IsVerified = false,
+    string? BleAddress = null);
 
 public sealed class UdpDiscoveryHost : IAsyncDisposable
 {
@@ -126,7 +127,12 @@ public sealed class UdpDiscoveryHost : IAsyncDisposable
             return;
 
         IPAddress normalized = peer.Address.IsIPv4MappedToIPv6 ? peer.Address.MapToIPv4() : peer.Address;
-        if (!peer.IsVerified && _peers.Values.Any(p => p.IsVerified && NormalizeIp(p.Address).Equals(normalized)))
+        bool hasRoutableIp = !normalized.Equals(IPAddress.Any) && !normalized.Equals(IPAddress.None);
+        if (!peer.IsVerified && hasRoutableIp && _peers.Values.Any(p => p.IsVerified && NormalizeIp(p.Address).Equals(normalized)))
+            return;
+
+        if (!peer.IsVerified && !string.IsNullOrEmpty(peer.BleAddress) &&
+            _peers.Values.Any(p => p.IsVerified && string.Equals(p.BleAddress, peer.BleAddress, StringComparison.OrdinalIgnoreCase)))
             return;
 
         _peers[peer.DeviceIdHex] = peer with { Address = normalized };
@@ -139,6 +145,7 @@ public sealed class UdpDiscoveryHost : IAsyncDisposable
             return;
 
         IPAddress normalized = NormalizeIp(verifiedPeer.Address);
+        bool hasRoutableIp = !normalized.Equals(IPAddress.Any) && !normalized.Equals(IPAddress.None);
         if (!string.IsNullOrEmpty(oldSyntheticIdHex) &&
             !oldSyntheticIdHex.Equals(verifiedPeer.DeviceIdHex, StringComparison.OrdinalIgnoreCase))
         {
@@ -150,7 +157,9 @@ public sealed class UdpDiscoveryHost : IAsyncDisposable
         {
             if (!kv.Key.Equals(verifiedPeer.DeviceIdHex, StringComparison.OrdinalIgnoreCase) &&
                 !kv.Value.IsVerified &&
-                NormalizeIp(kv.Value.Address).Equals(normalized))
+                ((hasRoutableIp && NormalizeIp(kv.Value.Address).Equals(normalized)) ||
+                 (!string.IsNullOrEmpty(verifiedPeer.BleAddress) &&
+                  string.Equals(kv.Value.BleAddress, verifiedPeer.BleAddress, StringComparison.OrdinalIgnoreCase))))
             {
                 if (_peers.TryRemove(kv.Key, out _))
                     PeerRemoved?.Invoke(kv.Key);

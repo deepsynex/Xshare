@@ -36,4 +36,56 @@ final class XspVectorTests: XCTestCase {
         XCTAssertThrowsError(try XspPathGuard.resolveSafeDestination(downloadRoot: root, relativePath: "folder/CON.txt"))
         XCTAssertThrowsError(try XspPathGuard.resolveSafeDestination(downloadRoot: root, relativePath: "file.txt:ads"))
     }
+
+    func testPairRequestCodecAndPinCommitmentValidation() throws {
+        let id = XspDeviceIdentity.loadOrCreate()
+        let shared = Data(repeating: 0x11, count: 32)
+        let cNonce = Data(repeating: 0x22, count: 32)
+        let sNonce = Data(repeating: 0x33, count: 32)
+        let pairingId = Data(repeating: 0x44, count: 16)
+        let initNonce = Data(repeating: 0x55, count: 32)
+
+        XCTAssertTrue(XspPinPairing.isValidPin4Digit("0429"))
+        XCTAssertFalse(XspPinPairing.isValidPin4Digit("429"))
+        XCTAssertFalse(XspPinPairing.isValidPin4Digit("12a4"))
+
+        let goodCommit = XspPinPairing.computePinCommitment(
+            sharedSecret: shared,
+            clientNonce: cNonce,
+            serverNonce: sNonce,
+            pin4Digit: "4829"
+        )
+        let wrongCommit = XspPinPairing.computePinCommitment(
+            sharedSecret: shared,
+            clientNonce: cNonce,
+            serverNonce: sNonce,
+            pin4Digit: "4828"
+        )
+        XCTAssertNotEqual(goodCommit, wrongCommit)
+        XCTAssertTrue(XspPinPairing.constantTimeEquals(goodCommit, goodCommit))
+        XCTAssertFalse(XspPinPairing.constantTimeEquals(goodCommit, wrongCommit))
+
+        let sig = try XspPinPairing.signPairRequest(
+            identity: id,
+            pairingId: pairingId,
+            commitment: goodCommit,
+            initiatorNonce: initNonce
+        )
+        let req = PairRequestPayload(
+            pairingId: pairingId,
+            sasCommitmentSha256: goodCommit,
+            initiatorNonce: initNonce,
+            signature64: sig
+        )
+        let encoded = XspCodec.encodePairRequest(req)
+        XCTAssertEqual(encoded.count, 144)
+        let decoded = try XspCodec.decodePairRequest(encoded)
+        XCTAssertEqual(decoded, req)
+        XCTAssertTrue(XspPinPairing.verifyPairRequestSignature(peerEdPubkey: id.publicKey32, req: decoded))
+
+        let pc = PairCompletePayload(pairingId: pairingId, status: 0, trusted: true)
+        let pcEnc = XspCodec.encodePairComplete(pc)
+        XCTAssertEqual(pcEnc.count, 18)
+        XCTAssertEqual(try XspCodec.decodePairComplete(pcEnc), pc)
+    }
 }

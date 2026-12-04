@@ -92,21 +92,73 @@ public final class XspTransferEngine: ObservableObject {
     @Published public var listeningTcpPort: UInt16 = 0
     @Published public var connectedPeer: ConnectedPeerSession?
     @Published public var isConnecting: Bool = false
+    @Published public var pairingPin: String = XspPinPairing.generatePin4Digit()
 
     public let identity: XspDeviceIdentity
     public let downloadDirectory: URL
     public private(set) var wireless: AppleWirelessCoordinator!
 
+    private actor BleTransferGate {
+        private var locked = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+        func acquire() async {
+            if !locked { locked = true; return }
+            await withCheckedContinuation { cont in waiters.append(cont) }
+        }
+        func tryAcquire() -> Bool {
+            if locked { return false }
+            locked = true
+            return true
+        }
+        func release() {
+            if waiters.isEmpty { locked = false }
+            else { waiters.removeFirst().resume() }
+        }
+    }
+
+    private enum XspTransportLink: @unchecked Sendable {
+        case nw(NWConnection, String, String)
+        case ble(BleGattByteChannel, String)
+
+        var remoteHost: String {
+            switch self {
+            case let .nw(_, host, _): return host
+            case let .ble(_, uid): return "ble://\(uid)"
+            }
+        }
+        var transportLabel: String {
+            switch self {
+            case let .nw(_, _, label): return label
+            case .ble: return "Bluetooth BLE (Offline P2P)"
+            }
+        }
+        var isBlePersistent: Bool {
+            if case .ble = self { return true }
+            return false
+        }
+        var bleId: String? {
+            if case let .ble(_, uid) = self { return uid }
+            return nil
+        }
+    }
+
     private let tlsIdentity: sec_identity_t?
     private var quicListener: NWListener?
     private var tcpListener: NWListener?
     private var activeConnTask: Task<Void, Never>?
-    private var activeConnection: NWConnection?
+    private var activeConnection: XspTransportLink?
+    private var activeBleState: (peerIdHex: String, channel: BleGattByteChannel, gate: BleTransferGate)?
+    private let pinLock = NSLock()
+    private var currentPinValue: String
+    private var pinVerifiedPeersHex: Set<String> = []
     private var pendingContinuation: CheckedContinuation<Bool, Never>?
     private var pausedTransfers: Set<String> = []
     private var cancelledTransfers: Set<String> = []
 
     public init() {
+        let initialPin = XspPinPairing.generatePin4Digit()
+        self.currentPinValue = initialPin
+        self.pairingPin = initialPin
         self.identity = XspDeviceIdentity.loadOrCreate()
         self.tlsIdentity = TlsIdentityBuilder.loadOrCreateSecIdentity()
 
@@ -121,6 +173,39 @@ public final class XspTransferEngine: ObservableObject {
             tcpPortProvider: { [weak self] in self?.listeningTcpPort ?? XspConstants.tcpPort },
             isDiscoverableProvider: { [weak self] in self?.discoverable ?? true }
         )
+        self.wireless.onIncomingBleChannel = { [weak self] bleId, channel in
+            Task.detached { [weak self] in
+                await self?.handleIncomingLink(.ble(channel, bleId))
+            }
+        }
+    }
+
+    public func regeneratePairingPin() {
+        let next = XspPinPairing.generatePin4Digit()
+        pinLock.lock()
+        currentPinValue = next
+        pinVerifiedPeersHex.removeAll()
+        pinLock.unlock()
+        pairingPin = next
+        statusBanner = "New 4-digit Pair PIN: \(next)"
+    }
+
+    nonisolated private func getCurrentPin() -> String {
+        pinLock.lock()
+        defer { pinLock.unlock() }
+        return currentPinValue
+    }
+
+    nonisolated private func markPinVerified(_ peerIdHex: String) {
+        pinLock.lock()
+        pinVerifiedPeersHex.insert(peerIdHex.lowercased())
+        pinLock.unlock()
+    }
+
+    nonisolated private func isPinVerified(_ peerIdHex: String) -> Bool {
+        pinLock.lock()
+        defer { pinLock.unlock() }
+        return pinVerifiedPeersHex.contains(peerIdHex.lowercased())
     }
 
     public func startServices() {
@@ -156,7 +241,11 @@ public final class XspTransferEngine: ObservableObject {
         else { trustedDeviceIdsHex.insert(deviceIdHex) }
     }
 
-    public func connectToPeer(_ peer: DiscoveredPeer) {
+    public func connectToPeer(_ peer: DiscoveredPeer, pin4Digit: String) {
+        guard XspPinPairing.isValidPin4Digit(pin4Digit) else {
+            statusBanner = "Enter the 4-digit Pairing PIN shown on the other device."
+            return
+        }
         if wireless.isSelfPeer(deviceId: peer.deviceId, deviceIdHex: peer.deviceIdHex, host: peer.host, quicPort: peer.quicPort, tcpPort: peer.tcpPort) {
             statusBanner = "Cannot connect to your own device."
             return
@@ -166,19 +255,13 @@ public final class XspTransferEngine: ObservableObject {
         let useQuic = preferQuic
         let secId = tlsIdentity
         isConnecting = true
-        statusBanner = "Connecting to \(peer.deviceName)..."
+        statusBanner = "Verifying 4-digit PIN with \(peer.deviceName)..."
 
         activeConnTask = Task.detached { [weak self] in
             guard let self else { return }
             do {
-                let (conn, transportLabel) = try await Self.connectBest(
-                    host: peer.host,
-                    quicPort: peer.quicPort,
-                    tcpPort: peer.tcpPort,
-                    preferQuic: useQuic,
-                    tlsId: secId
-                )
-                await MainActor.run { self.activeConnection = conn }
+                let link = try await self.connectLink(peer: peer, preferQuic: useQuic, tlsId: secId)
+                await MainActor.run { self.activeConnection = link }
 
                 let x25519 = Curve25519.KeyAgreement.PrivateKey()
                 let clientNonce = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
@@ -192,7 +275,7 @@ public final class XspTransferEngine: ObservableObject {
                     minVersion: XspConstants.version1_0,
                     maxVersion: XspConstants.version1_0,
                     selectedVersion: 0,
-                    transportMask: XspConstants.transportQuicLan | XspConstants.transportTcpTls,
+                    transportMask: XspConstants.transportQuicLan | XspConstants.transportTcpTls | XspConstants.transportBle,
                     maxParallelStreams: 8,
                     preferredChunkSize: XspConstants.defaultChunkSize,
                     nonce32: clientNonce,
@@ -200,8 +283,8 @@ public final class XspTransferEngine: ObservableObject {
                     ed25519Pubkey32: self.identity.publicKey32,
                     signature64: sig
                 )
-                try await Self.sendFrame(conn, frame: self.makeFrame(.hello, flags: XspConstants.flagAckRequested, receiverId: peer.deviceId, payload: XspCodec.encodeHello(hello)))
-                let ackFrame = try await Self.readFrame(conn)
+                try await Self.sendLinkFrame(link, frame: self.makeFrame(.hello, flags: XspConstants.flagAckRequested, receiverId: peer.deviceId, payload: XspCodec.encodeHello(hello)))
+                let ackFrame = try await Self.readLinkFrame(link)
                 guard ackFrame.header.msgType == .helloAck else {
                     throw XspProtocolError.malformedFrame("Expected HelloAck")
                 }
@@ -212,23 +295,55 @@ public final class XspTransferEngine: ObservableObject {
                     throw XspProtocolError.malformedFrame("Cannot connect to your own device")
                 }
                 let shared = try x25519.sharedSecretFromKeyAgreement(with: Curve25519.KeyAgreement.PublicKey(rawRepresentation: ackHello.x25519Ephemeral32))
-                let sasCode = shared.withUnsafeBytes { rawBuf in
-                    XspSasPairing.deriveSasCode(
-                        sharedSecret: Data(rawBuf),
-                        initiatorNonce: clientNonce,
-                        responderNonce: ackHello.nonce32,
-                        initiatorId: self.identity.deviceId,
-                        responderId: actualId
-                    )
+                let sharedData = shared.withUnsafeBytes { Data($0) }
+                let sasCode = XspSasPairing.deriveSasCode(
+                    sharedSecret: sharedData,
+                    initiatorNonce: clientNonce,
+                    responderNonce: ackHello.nonce32,
+                    initiatorId: self.identity.deviceId,
+                    responderId: actualId
+                )
+
+                // Mandatory 4-digit PIN handshake over XSP PairRequest -> PairComplete
+                let pairingId = Data((0..<16).map { _ in UInt8.random(in: 0...255) })
+                let initNonce = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
+                let commitment = XspPinPairing.computePinCommitment(
+                    sharedSecret: sharedData,
+                    clientNonce: clientNonce,
+                    serverNonce: ackHello.nonce32,
+                    pin4Digit: pin4Digit
+                )
+                let pairSig = try XspPinPairing.signPairRequest(
+                    identity: self.identity,
+                    pairingId: pairingId,
+                    commitment: commitment,
+                    initiatorNonce: initNonce
+                )
+                let pairReq = PairRequestPayload(
+                    pairingId: pairingId,
+                    sasCommitmentSha256: commitment,
+                    initiatorNonce: initNonce,
+                    signature64: pairSig
+                )
+                try await Self.sendLinkFrame(link, frame: self.makeFrame(.pairRequest, flags: XspConstants.flagAckRequested, receiverId: actualId, payload: XspCodec.encodePairRequest(pairReq)))
+
+                let pairResp = try await Self.readLinkFrame(link)
+                guard pairResp.header.msgType == .pairComplete else {
+                    throw XspProtocolError.malformedFrame("Expected PairComplete response")
+                }
+                let pc = try XspCodec.decodePairComplete(pairResp.payload)
+                guard pc.pairingId == pairingId, pc.status == 0 else {
+                    throw XspProtocolError.malformedFrame("Incorrect 4-digit PIN")
                 }
 
                 let pingNonce = Data((0..<8).map { _ in UInt8.random(in: 0...255) })
-                try await Self.sendFrame(conn, frame: self.makeFrame(.ping, flags: XspConstants.flagAckRequested, receiverId: actualId, payload: pingNonce))
-                let pong = try await Self.readFrame(conn)
+                try await Self.sendLinkFrame(link, frame: self.makeFrame(.ping, flags: XspConstants.flagAckRequested, receiverId: actualId, payload: pingNonce))
+                let pong = try await Self.readLinkFrame(link)
                 guard pong.header.msgType == .pong, pong.payload == pingNonce else {
                     throw XspProtocolError.malformedFrame("Expected matching Pong")
                 }
 
+                self.markPinVerified(actualId.hexString)
                 let verifiedPeer = DiscoveredPeer(
                     deviceId: actualId,
                     deviceIdHex: actualId.hexString,
@@ -240,33 +355,54 @@ public final class XspTransferEngine: ObservableObject {
                     tcpPort: peer.tcpPort,
                     maxStreams: ackHello.maxParallelStreams,
                     maxChunkSize: ackHello.preferredChunkSize,
-                    trusted: await MainActor.run { self.trustedDeviceIdsHex.contains(actualId.hexString) },
+                    trusted: true,
                     signalQuality: 100,
-                    transportLabel: transportLabel,
+                    transportLabel: link.transportLabel,
                     lastSeenMs: Self.nowMs(),
-                    isVerified: true
+                    isVerified: true,
+                    blePeripheralId: peer.blePeripheralId ?? link.bleId
                 )
 
+                var bleGate: BleTransferGate?
+                if case let .ble(ch, _) = link {
+                    let g = BleTransferGate()
+                    bleGate = g
+                    await MainActor.run {
+                        self.activeBleState = (actualId.hexString, ch, g)
+                    }
+                }
+
                 await MainActor.run {
+                    self.trustedDeviceIdsHex.insert(actualId.hexString)
                     self.wireless.promoteVerifiedPeer(verifiedPeer, replacingSyntheticId: peer.id)
                     self.isConnecting = false
-                    self.connectedPeer = ConnectedPeerSession(peer: verifiedPeer, sasCode: sasCode, transportLabel: transportLabel)
+                    self.connectedPeer = ConnectedPeerSession(peer: verifiedPeer, sasCode: sasCode, transportLabel: link.transportLabel)
                     self.statusBanner = "Connected to \(verifiedPeer.deviceName) • Code \(sasCode)"
                 }
 
                 while !Task.isCancelled {
                     try await Task.sleep(nanoseconds: 12_000_000_000)
                     if Task.isCancelled { break }
-                    let kaNonce = Data((0..<8).map { _ in UInt8.random(in: 0...255) })
-                    try await Self.sendFrame(conn, frame: self.makeFrame(.ping, flags: XspConstants.flagAckRequested, receiverId: actualId, payload: kaNonce))
-                    let kaPong = try await Self.readFrame(conn)
-                    guard kaPong.header.msgType == .pong, kaPong.payload == kaNonce else { break }
+                    if let g = bleGate {
+                        guard await g.tryAcquire() else { continue }
+                        defer { Task { await g.release() } }
+                        let kaNonce = Data((0..<8).map { _ in UInt8.random(in: 0...255) })
+                        try await Self.sendLinkFrame(link, frame: self.makeFrame(.ping, flags: XspConstants.flagAckRequested, receiverId: actualId, payload: kaNonce))
+                        let kaPong = try await Self.readLinkFrame(link)
+                        if kaPong.header.msgType != .pong || kaPong.payload != kaNonce { break }
+                    } else {
+                        let kaNonce = Data((0..<8).map { _ in UInt8.random(in: 0...255) })
+                        try await Self.sendLinkFrame(link, frame: self.makeFrame(.ping, flags: XspConstants.flagAckRequested, receiverId: actualId, payload: kaNonce))
+                        let kaPong = try await Self.readLinkFrame(link)
+                        guard kaPong.header.msgType == .pong, kaPong.payload == kaNonce else { break }
+                    }
                 }
             } catch {
                 await MainActor.run {
                     self.isConnecting = false
                     if !Task.isCancelled {
                         self.connectedPeer = nil
+                        self.activeBleState = nil
                         self.statusBanner = "Connection ended: \(error.localizedDescription)"
                     }
                 }
@@ -277,8 +413,11 @@ public final class XspTransferEngine: ObservableObject {
     public func disconnectPeer() {
         activeConnTask?.cancel()
         activeConnTask = nil
-        activeConnection?.cancel()
+        if let conn = activeConnection {
+            Self.closeLink(conn)
+        }
         activeConnection = nil
+        activeBleState = nil
         isConnecting = false
         if connectedPeer != nil {
             connectedPeer = nil
@@ -344,7 +483,7 @@ public final class XspTransferEngine: ObservableObject {
                 }
             }
             listener.newConnectionHandler = { [weak self] conn in
-                Task.detached { await self?.handleIncomingConnection(conn) }
+                Task.detached { await self?.handleIncomingLink(.nw(conn, Self.extractHost(conn), "TCP TLS 1.3")) }
             }
             listener.start(queue: .global(qos: .userInitiated))
             tcpListener = listener
@@ -363,7 +502,7 @@ public final class XspTransferEngine: ObservableObject {
                 }
             }
             qListener.newConnectionHandler = { [weak self] conn in
-                Task.detached { await self?.handleIncomingConnection(conn) }
+                Task.detached { await self?.handleIncomingLink(.nw(conn, Self.extractHost(conn), "QUIC TLS 1.3")) }
             }
             qListener.start(queue: .global(qos: .userInitiated))
             quicListener = qListener
@@ -403,17 +542,27 @@ public final class XspTransferEngine: ObservableObject {
         useQuic: Bool,
         tlsId: sec_identity_t?
     ) async {
-        let portVal = (useQuic && peer.quicPort > 0) ? peer.quicPort : peer.tcpPort
-        let actuallyQuic = useQuic && peer.quicPort > 0
-        guard let port = NWEndpoint.Port(rawValue: portVal) else { return }
-
-        let params = Self.makeTlsParameters(identity: tlsId, useQuic: actuallyQuic)
-        let conn = NWConnection(host: NWEndpoint.Host(peer.host), port: port, using: params)
-        conn.start(queue: .global(qos: .userInitiated))
-        defer { conn.cancel() }
-
         do {
-            try await Self.waitReady(conn)
+            let activeBle = await MainActor.run { self.activeBleState }
+            if let bleState = activeBle, bleState.peerIdHex.caseInsensitiveCompare(peer.deviceIdHex) == .orderedSame {
+                await bleState.gate.acquire()
+                do {
+                    try await sendOverLink(
+                        .ble(bleState.channel, peer.blePeripheralId ?? ""),
+                        peer: peer, transferId: transferId, tidHex: tidHex,
+                        manifest: manifest, senderName: senderName, chunkCap: 65536
+                    )
+                } catch {
+                    await bleState.gate.release()
+                    throw error
+                }
+                await bleState.gate.release()
+                return
+            }
+
+            let link = try await connectLink(peer: peer, preferQuic: useQuic, tlsId: tlsId)
+            defer { Self.closeLink(link) }
+
             let x25519 = Curve25519.KeyAgreement.PrivateKey()
             let nonce = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
             let sig = try identity.signHelloTranscript(
@@ -426,7 +575,7 @@ public final class XspTransferEngine: ObservableObject {
                 minVersion: XspConstants.version1_0,
                 maxVersion: XspConstants.version1_0,
                 selectedVersion: 0,
-                transportMask: XspConstants.transportQuicLan | XspConstants.transportTcpTls,
+                transportMask: XspConstants.transportQuicLan | XspConstants.transportTcpTls | XspConstants.transportBle,
                 maxParallelStreams: 8,
                 preferredChunkSize: XspConstants.defaultChunkSize,
                 nonce32: nonce,
@@ -434,117 +583,132 @@ public final class XspTransferEngine: ObservableObject {
                 ed25519Pubkey32: identity.publicKey32,
                 signature64: sig
             )
-            try await Self.sendFrame(conn, frame: makeFrame(.hello, flags: XspConstants.flagAckRequested, receiverId: peer.deviceId, payload: XspCodec.encodeHello(hello)))
-            let ackFrame = try await Self.readFrame(conn)
+            try await Self.sendLinkFrame(link, frame: makeFrame(.hello, flags: XspConstants.flagAckRequested, receiverId: peer.deviceId, payload: XspCodec.encodeHello(hello)))
+            let ackFrame = try await Self.readLinkFrame(link)
             guard ackFrame.header.msgType == .helloAck else { throw XspProtocolError.malformedFrame("Expected HelloAck") }
             try XspDeviceIdentity.verifyPeerHello(try XspCodec.decodeHello(ackFrame.payload), senderDeviceId: ackFrame.header.senderDeviceId)
 
-            let totalBytes = manifest.reduce(UInt64(0)) { $0 + $1.1.sizeBytes }
-            let offer = TransferOfferPayload(
-                transferId: transferId,
-                expiresAtMs: Self.nowMs() + 120_000,
-                totalFiles: UInt32(manifest.count),
-                totalBytes: totalBytes,
-                preferredChunkSize: XspConstants.defaultChunkSize,
-                senderName: senderName,
-                files: manifest.map(\.1)
-            )
-            try await Self.sendFrame(conn, frame: makeFrame(.transferOffer, flags: XspConstants.flagAckRequested, receiverId: peer.deviceId, payload: try XspCodec.encodeTransferOffer(offer)))
-
-            let resp = try await Self.readFrame(conn)
-            if resp.header.msgType == .transferReject {
-                let rej = try XspCodec.decodeTransferReject(resp.payload)
-                await recordOutcome(tidHex: tidHex, peerIdHex: peer.deviceIdHex, peerName: peer.deviceName, direction: "Sent", fileCount: manifest.count, totalBytes: totalBytes, status: "Rejected: \(rej.reason)")
-                return
-            }
-            guard resp.header.msgType == .transferAccept else {
-                throw XspProtocolError.malformedFrame("Expected TransferAccept")
-            }
-            let accept = try XspCodec.decodeTransferAccept(resp.payload)
-            let chunkSz = max(65536, accept.negotiatedChunkSize)
-
-            var sentTotal: UInt64 = 0
-            let start = Date()
-            for (url, meta) in manifest {
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-
-                let totalChunks = meta.sizeBytes == 0 ? 0 : (meta.sizeBytes + UInt64(chunkSz) - 1) / UInt64(chunkSz)
-                let handle = try FileHandle(forReadingFrom: url)
-                defer { try? handle.close() }
-
-                for idx in 0..<totalChunks {
-                    while await isPaused(tidHex) {
-                        if await isCancelled(tidHex) { throw CancellationError() }
-                        try await Task.sleep(nanoseconds: 100_000_000)
-                    }
-                    if await isCancelled(tidHex) { throw CancellationError() }
-
-                    let offset = idx * UInt64(chunkSz)
-                    try handle.seek(toOffset: offset)
-                    let data = try handle.read(upToCount: Int(chunkSz)) ?? Data()
-                    let chunkSha = Data(SHA256.hash(data: data))
-                    let chunkPayload = XspCodec.encodeDataChunk(DataChunkPayload(
-                        transferId: transferId, fileId: meta.fileId,
-                        chunkIndex: idx, offset: offset,
-                        chunkSha256: chunkSha, data: data
-                    ))
-                    try await Self.sendFrame(conn, frame: makeFrame(.dataChunk, flags: XspConstants.flagAckRequested, receiverId: peer.deviceId, payload: chunkPayload))
-                    let ack = try await Self.readFrame(conn)
-                    if ack.header.msgType == .chunkAck {
-                        let parsed = try XspCodec.decodeChunkAck(ack.payload)
-                        if parsed.status == .hashMismatchRetry {
-                            try await Self.sendFrame(conn, frame: makeFrame(.dataChunk, flags: XspConstants.flagAckRequested, receiverId: peer.deviceId, payload: chunkPayload))
-                            _ = try await Self.readFrame(conn)
-                        }
-                    }
-
-                    sentTotal += UInt64(data.count)
-                    let sentSnapshot = sentTotal
-                    let elapsed = max(0.001, Date().timeIntervalSince(start))
-                    let speed = Double(sentSnapshot) / elapsed
-                    let eta = speed > 1 ? Double(totalBytes &- sentSnapshot) / speed : nil
-                    await MainActor.run {
-                        self.upsertProgressItem(TransferProgressItem(
-                            id: "\(tidHex):\(peer.deviceIdHex)",
-                            transferIdHex: tidHex,
-                            peerName: peer.deviceName,
-                            fileName: meta.relativePath,
-                            bytesTransferred: sentSnapshot,
-                            totalBytes: totalBytes,
-                            speedBytesPerSec: speed,
-                            etaSeconds: eta,
-                            state: "Sending"
-                        ))
-                    }
-                }
-
-                let fc = XspCodec.encodeFileComplete(FileCompletePayload(transferId: transferId, fileId: meta.fileId, expectedSha256: meta.sha256))
-                try await Self.sendFrame(conn, frame: makeFrame(.fileComplete, flags: XspConstants.flagAckRequested, receiverId: peer.deviceId, payload: fc))
-                let verFrame = try await Self.readFrame(conn)
-                let ver = try XspCodec.decodeFileVerified(verFrame.payload)
-                if ver.status != 0 {
-                    throw XspProtocolError.malformedFrame("Receiver SHA-256 verification failed")
-                }
-            }
-
-            var donePayload = transferId.prefix(16).padded(to: 16)
-            donePayload.append(0)
-            try await Self.sendFrame(conn, frame: makeFrame(.transferComplete, receiverId: peer.deviceId, payload: donePayload))
-            await recordOutcome(tidHex: tidHex, peerIdHex: peer.deviceIdHex, peerName: peer.deviceName, direction: "Sent", fileCount: manifest.count, totalBytes: totalBytes, status: "Verified (SHA-256)")
+            let cap: UInt32 = link.isBlePersistent ? 65536 : XspConstants.defaultChunkSize
+            try await sendOverLink(link, peer: peer, transferId: transferId, tidHex: tidHex, manifest: manifest, senderName: senderName, chunkCap: cap)
         } catch {
             await recordOutcome(tidHex: tidHex, peerIdHex: peer.deviceIdHex, peerName: peer.deviceName, direction: "Sent", fileCount: manifest.count, totalBytes: 0, status: "Failed: \(error.localizedDescription)")
         }
     }
 
-    nonisolated private func handleIncomingConnection(_ conn: NWConnection) async {
-        conn.start(queue: .global(qos: .userInitiated))
-        defer { conn.cancel() }
+    nonisolated private func sendOverLink(
+        _ link: XspTransportLink,
+        peer: DiscoveredPeer,
+        transferId: Data,
+        tidHex: String,
+        manifest: [(URL, FileOfferEntry)],
+        senderName: String,
+        chunkCap: UInt32
+    ) async throws {
+        let totalBytes = manifest.reduce(UInt64(0)) { $0 + $1.1.sizeBytes }
+        let offer = TransferOfferPayload(
+            transferId: transferId,
+            expiresAtMs: Self.nowMs() + 120_000,
+            totalFiles: UInt32(manifest.count),
+            totalBytes: totalBytes,
+            preferredChunkSize: min(XspConstants.defaultChunkSize, chunkCap),
+            senderName: senderName,
+            files: manifest.map(\.1)
+        )
+        try await Self.sendLinkFrame(link, frame: makeFrame(.transferOffer, flags: XspConstants.flagAckRequested, receiverId: peer.deviceId, payload: try XspCodec.encodeTransferOffer(offer)))
+
+        let resp = try await Self.readLinkFrame(link)
+        if resp.header.msgType == .transferReject {
+            let rej = try XspCodec.decodeTransferReject(resp.payload)
+            await recordOutcome(tidHex: tidHex, peerIdHex: peer.deviceIdHex, peerName: peer.deviceName, direction: "Sent", fileCount: manifest.count, totalBytes: totalBytes, status: "Rejected: \(rej.reason)")
+            return
+        }
+        guard resp.header.msgType == .transferAccept else {
+            throw XspProtocolError.malformedFrame("Expected TransferAccept")
+        }
+        let accept = try XspCodec.decodeTransferAccept(resp.payload)
+        let chunkSz = max(65536, accept.negotiatedChunkSize)
+
+        var sentTotal: UInt64 = 0
+        let start = Date()
+        for (url, meta) in manifest {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+
+            let totalChunks = meta.sizeBytes == 0 ? 0 : (meta.sizeBytes + UInt64(chunkSz) - 1) / UInt64(chunkSz)
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+
+            for idx in 0..<totalChunks {
+                while await isPaused(tidHex) {
+                    if await isCancelled(tidHex) { throw CancellationError() }
+                    try await Task.sleep(nanoseconds: 100_000_000)
+                }
+                if await isCancelled(tidHex) { throw CancellationError() }
+
+                let offset = idx * UInt64(chunkSz)
+                try handle.seek(toOffset: offset)
+                let data = try handle.read(upToCount: Int(chunkSz)) ?? Data()
+                let chunkSha = Data(SHA256.hash(data: data))
+                let chunkPayload = XspCodec.encodeDataChunk(DataChunkPayload(
+                    transferId: transferId, fileId: meta.fileId,
+                    chunkIndex: idx, offset: offset,
+                    chunkSha256: chunkSha, data: data
+                ))
+                try await Self.sendLinkFrame(link, frame: makeFrame(.dataChunk, flags: XspConstants.flagAckRequested, receiverId: peer.deviceId, payload: chunkPayload))
+                let ack = try await Self.readLinkFrame(link)
+                if ack.header.msgType == .chunkAck {
+                    let parsed = try XspCodec.decodeChunkAck(ack.payload)
+                    if parsed.status == .hashMismatchRetry {
+                        try await Self.sendLinkFrame(link, frame: makeFrame(.dataChunk, flags: XspConstants.flagAckRequested, receiverId: peer.deviceId, payload: chunkPayload))
+                        _ = try await Self.readLinkFrame(link)
+                    }
+                }
+
+                sentTotal += UInt64(data.count)
+                let sentSnapshot = sentTotal
+                let elapsed = max(0.001, Date().timeIntervalSince(start))
+                let speed = Double(sentSnapshot) / elapsed
+                let eta = speed > 1 ? Double(totalBytes &- sentSnapshot) / speed : nil
+                await MainActor.run {
+                    self.upsertProgressItem(TransferProgressItem(
+                        id: "\(tidHex):\(peer.deviceIdHex)",
+                        transferIdHex: tidHex,
+                        peerName: peer.deviceName,
+                        fileName: meta.relativePath,
+                        bytesTransferred: sentSnapshot,
+                        totalBytes: totalBytes,
+                        speedBytesPerSec: speed,
+                        etaSeconds: eta,
+                        state: "Sending"
+                    ))
+                }
+            }
+
+            let fc = XspCodec.encodeFileComplete(FileCompletePayload(transferId: transferId, fileId: meta.fileId, expectedSha256: meta.sha256))
+            try await Self.sendLinkFrame(link, frame: makeFrame(.fileComplete, flags: XspConstants.flagAckRequested, receiverId: peer.deviceId, payload: fc))
+            let verFrame = try await Self.readLinkFrame(link)
+            let ver = try XspCodec.decodeFileVerified(verFrame.payload)
+            if ver.status != 0 {
+                throw XspProtocolError.malformedFrame("Receiver SHA-256 verification failed")
+            }
+        }
+
+        var donePayload = transferId.prefix(16).padded(to: 16)
+        donePayload.append(0)
+        try await Self.sendLinkFrame(link, frame: makeFrame(.transferComplete, receiverId: peer.deviceId, payload: donePayload))
+        await recordOutcome(tidHex: tidHex, peerIdHex: peer.deviceIdHex, peerName: peer.deviceName, direction: "Sent", fileCount: manifest.count, totalBytes: totalBytes, status: "Verified (SHA-256)")
+    }
+
+    nonisolated private func handleIncomingLink(_ link: XspTransportLink) async {
+        defer { Self.closeLink(link) }
+        if case let .nw(conn, _, _) = link {
+            conn.start(queue: .global(qos: .userInitiated))
+            do { try await Self.waitReady(conn) } catch { return }
+        }
 
         let replay = XspReplayGuard()
         do {
-            try await Self.waitReady(conn)
-            let helloFrame = try await Self.readFrame(conn)
+            let helloFrame = try await Self.readLinkFrame(link)
             guard helloFrame.header.msgType == .hello else { return }
             try await replay.validateAndRecord(messageId: helloFrame.header.messageId, timestampMs: helloFrame.header.timestampMs, nowMs: Self.nowMs())
             let peerHello = try XspCodec.decodeHello(helloFrame.payload)
@@ -562,29 +726,31 @@ public final class XspTransferEngine: ObservableObject {
             let ackHello = HelloPayload(
                 minVersion: XspConstants.version1_0, maxVersion: XspConstants.version1_0,
                 selectedVersion: XspConstants.version1_0,
-                transportMask: XspConstants.transportQuicLan | XspConstants.transportTcpTls,
+                transportMask: XspConstants.transportQuicLan | XspConstants.transportTcpTls | XspConstants.transportBle,
                 maxParallelStreams: 4, preferredChunkSize: XspConstants.defaultChunkSize,
                 nonce32: nonce, x25519Ephemeral32: x25519.publicKey.rawRepresentation,
                 ed25519Pubkey32: identity.publicKey32, signature64: sig
             )
             let shared = try x25519.sharedSecretFromKeyAgreement(with: Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerHello.x25519Ephemeral32))
-            let sasCode = shared.withUnsafeBytes { rawBuf in
-                XspSasPairing.deriveSasCode(
-                    sharedSecret: Data(rawBuf),
-                    initiatorNonce: peerHello.nonce32,
-                    responderNonce: nonce,
-                    initiatorId: peerId,
-                    responderId: identity.deviceId
-                )
-            }
-            try await Self.sendFrame(conn, frame: makeFrame(.helloAck, receiverId: peerId, payload: XspCodec.encodeHello(ackHello)))
+            let sharedData = shared.withUnsafeBytes { Data($0) }
+            let sasCode = XspSasPairing.deriveSasCode(
+                sharedSecret: sharedData,
+                initiatorNonce: peerHello.nonce32,
+                responderNonce: nonce,
+                initiatorId: peerId,
+                responderId: identity.deviceId
+            )
+            try await Self.sendLinkFrame(link, frame: makeFrame(.helloAck, receiverId: peerId, payload: XspCodec.encodeHello(ackHello)))
 
-            var offerOpt: TransferOfferPayload?
+            var pinVerified = isPinVerified(peerIdHex)
             var wasPingSession = false
+
+            outerSessionLoop: while true {
+            var offerOpt: TransferOfferPayload?
             while true {
                 let nextFrame: XspFrame
                 do {
-                    nextFrame = try await Self.readFrame(conn)
+                    nextFrame = try await Self.readLinkFrame(link)
                 } catch {
                     if wasPingSession {
                         await MainActor.run {
@@ -598,33 +764,63 @@ public final class XspTransferEngine: ObservableObject {
                     throw error
                 }
                 try await replay.validateAndRecord(messageId: nextFrame.header.messageId, timestampMs: nextFrame.header.timestampMs, nowMs: Self.nowMs())
+
+                if nextFrame.header.msgType == .pairRequest {
+                    let req = try XspCodec.decodePairRequest(nextFrame.payload)
+                    let validSig = XspPinPairing.verifyPairRequestSignature(peerEdPubkey: peerHello.ed25519Pubkey32, req: req)
+                    let expected = XspPinPairing.computePinCommitment(
+                        sharedSecret: sharedData,
+                        clientNonce: peerHello.nonce32,
+                        serverNonce: nonce,
+                        pin4Digit: getCurrentPin()
+                    )
+                    let matched = validSig && XspPinPairing.constantTimeEquals(expected, req.sasCommitmentSha256)
+                    let pcPayload = XspCodec.encodePairComplete(PairCompletePayload(
+                        pairingId: req.pairingId,
+                        status: matched ? 0 : 1,
+                        trusted: matched
+                    ))
+                    try await Self.sendLinkFrame(link, frame: makeFrame(.pairComplete, receiverId: peerId, payload: pcPayload))
+                    if !matched {
+                        try? await Task.sleep(nanoseconds: 60_000_000)
+                        return
+                    }
+                    pinVerified = true
+                    markPinVerified(peerIdHex)
+                    continue
+                }
+
                 if nextFrame.header.msgType == .ping {
-                    try await Self.sendFrame(conn, frame: makeFrame(.pong, receiverId: peerId, payload: nextFrame.payload))
+                    guard pinVerified else {
+                        let err = try XspCodec.encodeError(ErrorPayload(errorCode: 1007, fatal: true, message: "4-digit PIN required"))
+                        try? await Self.sendLinkFrame(link, frame: makeFrame(.error, receiverId: peerId, payload: err))
+                        return
+                    }
+                    try await Self.sendLinkFrame(link, frame: makeFrame(.pong, receiverId: peerId, payload: nextFrame.payload))
                     if !wasPingSession && peerId != identity.deviceId {
                         wasPingSession = true
-                        var remoteHost = "LAN"
-                        if let rep = conn.currentPath?.remoteEndpoint, case let .hostPort(h, _) = rep {
-                            remoteHost = "\(h)".components(separatedBy: "%").first ?? "\(h)"
-                        }
+                        let fallbackHost = link.remoteHost
+                        let tLabel = link.transportLabel
+                        let bleId = link.bleId
                         let maxStreams = peerHello.maxParallelStreams
                         let maxChunk = peerHello.preferredChunkSize
-                        let fallbackHost = remoteHost
                         let nowTime = Self.nowMs()
                         await MainActor.run {
-                            let trusted = self.trustedDeviceIdsHex.contains(peerIdHex)
+                            self.trustedDeviceIdsHex.insert(peerIdHex)
                             let existing = self.wireless.peers.first(where: { $0.deviceIdHex == peerIdHex })
                             let promoted = existing ?? DiscoveredPeer(
                                 deviceId: peerId, deviceIdHex: peerIdHex,
-                                deviceName: "Peer (\(fallbackHost))", deviceModel: "XShare",
+                                deviceName: bleId != nil ? "BLE Peer (\(bleId!.prefix(6)))" : "Peer (\(fallbackHost))",
+                                deviceModel: "XShare",
                                 osType: .unknown, host: fallbackHost,
                                 quicPort: XspConstants.quicPort, tcpPort: XspConstants.tcpPort,
                                 maxStreams: maxStreams, maxChunkSize: maxChunk,
-                                trusted: trusted, signalQuality: 95, transportLabel: "QUIC / TLS 1.3",
-                                lastSeenMs: nowTime, isVerified: true
+                                trusted: true, signalQuality: 95, transportLabel: tLabel,
+                                lastSeenMs: nowTime, isVerified: true, blePeripheralId: bleId
                             )
                             self.wireless.promoteVerifiedPeer(promoted)
                             if self.connectedPeer == nil {
-                                self.connectedPeer = ConnectedPeerSession(peer: promoted, sasCode: sasCode, transportLabel: promoted.transportLabel)
+                                self.connectedPeer = ConnectedPeerSession(peer: promoted, sasCode: sasCode, transportLabel: tLabel)
                                 self.statusBanner = "Connected to \(promoted.deviceName) • Code \(sasCode)"
                             }
                         }
@@ -632,7 +828,13 @@ public final class XspTransferEngine: ObservableObject {
                     continue
                 }
                 if nextFrame.header.msgType == .transferOffer {
-                    offerOpt = try XspCodec.decodeTransferOffer(nextFrame.payload)
+                    let parsedOffer = try XspCodec.decodeTransferOffer(nextFrame.payload)
+                    guard pinVerified else {
+                        let rej = try XspCodec.encodeTransferReject(TransferRejectPayload(transferId: parsedOffer.transferId, reasonCode: 1007, reason: "4-digit PIN pairing required"))
+                        try? await Self.sendLinkFrame(link, frame: makeFrame(.transferReject, receiverId: peerId, payload: rej))
+                        return
+                    }
+                    offerOpt = parsedOffer
                     break
                 }
                 return
@@ -658,7 +860,8 @@ public final class XspTransferEngine: ObservableObject {
 
             if !accepted {
                 let rej = try XspCodec.encodeTransferReject(TransferRejectPayload(transferId: offer.transferId, reasonCode: 1009, reason: "Rejected by user"))
-                try await Self.sendFrame(conn, frame: makeFrame(.transferReject, receiverId: peerId, payload: rej))
+                try await Self.sendLinkFrame(link, frame: makeFrame(.transferReject, receiverId: peerId, payload: rej))
+                if link.isBlePersistent { continue outerSessionLoop }
                 return
             }
 
@@ -688,12 +891,12 @@ public final class XspTransferEngine: ObservableObject {
                 transferId: offer.transferId, negotiatedChunkSize: chunkSz,
                 maxParallelStreams: 1, resumeEntries: resumeEntries
             ))
-            try await Self.sendFrame(conn, frame: makeFrame(.transferAccept, receiverId: peerId, payload: acc))
+            try await Self.sendLinkFrame(link, frame: makeFrame(.transferAccept, receiverId: peerId, payload: acc))
 
             var receivedBytes: UInt64 = 0
             let started = Date()
             while true {
-                let frame = try await Self.readFrame(conn)
+                let frame = try await Self.readLinkFrame(link)
                 try await replay.validateAndRecord(messageId: frame.header.messageId, timestampMs: frame.header.timestampMs, nowMs: Self.nowMs())
 
                 switch frame.header.msgType {
@@ -747,7 +950,7 @@ public final class XspTransferEngine: ObservableObject {
                         transferId: chunk.transferId, fileId: chunk.fileId,
                         chunkIndex: chunk.chunkIndex, status: ackStatus, windowCredits: 16
                     ))
-                    try await Self.sendFrame(conn, frame: makeFrame(.chunkAck, receiverId: peerId, payload: ack))
+                    try await Self.sendLinkFrame(link, frame: makeFrame(.chunkAck, receiverId: peerId, payload: ack))
 
                 case .fileComplete:
                     let fc = try XspCodec.decodeFileComplete(frame.payload)
@@ -771,18 +974,21 @@ public final class XspTransferEngine: ObservableObject {
                         transferId: fc.transferId, fileId: fc.fileId,
                         status: ok ? 0 : 1, actualSha256: actualSha
                     ))
-                    try await Self.sendFrame(conn, frame: makeFrame(.fileVerified, receiverId: peerId, payload: ver))
+                    try await Self.sendLinkFrame(link, frame: makeFrame(.fileVerified, receiverId: peerId, payload: ver))
 
                 case .transferComplete:
                     await recordOutcome(tidHex: tidHex, peerIdHex: peerIdHex, peerName: offer.senderName, direction: "Received", fileCount: Int(offer.totalFiles), totalBytes: offer.totalBytes, status: "Verified (SHA-256)")
+                    if link.isBlePersistent { continue outerSessionLoop }
                     return
 
                 case .transferCancel:
+                    if link.isBlePersistent { continue outerSessionLoop }
                     return
 
                 default:
                     break
                 }
+            }
             }
         } catch {
             await MainActor.run { self.statusBanner = "Session ended: \(error.localizedDescription)" }
@@ -923,6 +1129,72 @@ public final class XspTransferEngine: ObservableObject {
             if fired { return false }
             fired = true
             return true
+        }
+    }
+
+    nonisolated private func connectLink(
+        peer: DiscoveredPeer,
+        preferQuic: Bool,
+        tlsId: sec_identity_t?
+    ) async throws -> XspTransportLink {
+        let hasIp = !peer.host.isEmpty && !peer.host.hasPrefix("ble://")
+        if hasIp {
+            do {
+                let (conn, label) = try await Self.connectBest(
+                    host: peer.host,
+                    quicPort: peer.quicPort,
+                    tcpPort: peer.tcpPort,
+                    preferQuic: preferQuic,
+                    tlsId: tlsId
+                )
+                return .nw(conn, peer.host, label)
+            } catch {
+                if let bleId = peer.blePeripheralId {
+                    let ch = try await wireless.openBleClientChannel(peripheralUUID: bleId)
+                    return .ble(ch, bleId)
+                }
+                throw error
+            }
+        }
+        guard let bleId = peer.blePeripheralId ?? (peer.host.hasPrefix("ble://") ? String(peer.host.dropFirst(6)) : nil) else {
+            throw XspProtocolError.malformedFrame("No reachable Wi-Fi IP or BLE peer identifier")
+        }
+        let ch = try await wireless.openBleClientChannel(peripheralUUID: bleId)
+        return .ble(ch, bleId)
+    }
+
+    nonisolated private static func extractHost(_ conn: NWConnection) -> String {
+        if let rep = conn.currentPath?.remoteEndpoint, case let .hostPort(h, _) = rep {
+            return "\(h)".components(separatedBy: "%").first ?? "\(h)"
+        }
+        return "LAN"
+    }
+
+    nonisolated private static func closeLink(_ link: XspTransportLink) {
+        switch link {
+        case let .nw(conn, _, _): conn.cancel()
+        case let .ble(ch, _): ch.close()
+        }
+    }
+
+    nonisolated private static func sendLinkFrame(_ link: XspTransportLink, frame: XspFrame) async throws {
+        switch link {
+        case let .nw(conn, _, _):
+            try await sendFrame(conn, frame: frame)
+        case let .ble(ch, _):
+            try ch.send(try frame.encode())
+        }
+    }
+
+    nonisolated private static func readLinkFrame(_ link: XspTransportLink) async throws -> XspFrame {
+        switch link {
+        case let .nw(conn, _, _):
+            return try await readFrame(conn)
+        case let .ble(ch, _):
+            let hdrData = try await ch.readExact(XspConstants.headerSize)
+            let hdr = try XspHeader.decode(hdrData)
+            let body = hdr.payloadLen == 0 ? Data() : try await ch.readExact(Int(hdr.payloadLen))
+            return XspFrame(header: hdr, payload: body)
         }
     }
 

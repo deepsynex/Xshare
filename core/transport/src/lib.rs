@@ -39,6 +39,23 @@ pub struct BiStream {
     pub recv: Box<dyn AsyncRead + Unpin + Send>,
 }
 
+/// Creates a pair of in-memory bidirectional streams backed by `tokio::io::duplex` for bridging BLE GATT.
+pub fn create_duplex_bistream_pair(buffer_bytes: usize) -> (BiStream, BiStream) {
+    let (a, b) = tokio::io::duplex(buffer_bytes.max(16 * 1024));
+    let (r_a, w_a) = tokio::io::split(a);
+    let (r_b, w_b) = tokio::io::split(b);
+    (
+        BiStream {
+            send: Box::new(w_a),
+            recv: Box::new(r_a),
+        },
+        BiStream {
+            send: Box::new(w_b),
+            recv: Box::new(r_b),
+        },
+    )
+}
+
 impl BiStream {
     pub async fn write_frame(&mut self, frame: &XspFrame) -> Result<(), TransportError> {
         frame.write_to(&mut self.send).await?;
@@ -53,6 +70,7 @@ impl BiStream {
 pub enum XspConnection {
     Quic(quinn::Connection),
     TcpTls(Arc<tokio::sync::Mutex<Option<BiStream>>>, SocketAddr),
+    BleGatt(Arc<tokio::sync::Mutex<Option<BiStream>>>, String),
 }
 
 impl XspConnection {
@@ -60,6 +78,14 @@ impl XspConnection {
         match self {
             Self::Quic(conn) => conn.remote_address(),
             Self::TcpTls(_, addr) => *addr,
+            Self::BleGatt(_, _) => SocketAddr::from(([0, 0, 0, 0], 0)),
+        }
+    }
+
+    pub fn ble_identifier(&self) -> Option<&str> {
+        match self {
+            Self::BleGatt(_, id) => Some(id.as_str()),
+            _ => None,
         }
     }
 
@@ -67,6 +93,7 @@ impl XspConnection {
         match self {
             Self::Quic(_) => TransportKind::LanQuic,
             Self::TcpTls(_, _) => TransportKind::LanTcpTls,
+            Self::BleGatt(_, _) => TransportKind::BluetoothGatt,
         }
     }
 
@@ -91,6 +118,11 @@ impl XspConnection {
                 .await
                 .take()
                 .ok_or_else(|| TransportError::Tls("TCP TLS stream already claimed".into())),
+            Self::BleGatt(slot, _) => slot
+                .lock()
+                .await
+                .take()
+                .ok_or_else(|| TransportError::Tls("BLE GATT stream already claimed".into())),
         }
     }
 
@@ -111,6 +143,11 @@ impl XspConnection {
                 .await
                 .take()
                 .ok_or_else(|| TransportError::Tls("TCP TLS stream already claimed".into())),
+            Self::BleGatt(slot, _) => slot
+                .lock()
+                .await
+                .take()
+                .ok_or_else(|| TransportError::Tls("BLE GATT stream already claimed".into())),
         }
     }
 }

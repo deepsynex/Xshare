@@ -1,14 +1,19 @@
 package com.xshare.app.network
 
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.aware.WifiAwareManager
+import android.net.wifi.p2p.WifiP2pDevice
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
 import android.os.Looper
+import androidx.core.content.ContextCompat
 import java.net.Inet4Address
 import java.net.NetworkInterface
 
@@ -35,6 +40,7 @@ class WifiDiscoveryManager(
     private var p2pChannel: WifiP2pManager.Channel? = null
     private var regListener: NsdManager.RegistrationListener? = null
     private var discListener: NsdManager.DiscoveryListener? = null
+    private var p2pReceiver: BroadcastReceiver? = null
     @Volatile private var ownServiceName: String? = null
     @Volatile private var ownDeviceIdPrefix: String = ""
 
@@ -128,12 +134,57 @@ class WifiDiscoveryManager(
         })
     }
 
+    @SuppressLint("MissingPermission")
+    fun startWifiDirectPeerDiscovery(onPeersChanged: (List<WifiP2pDevice>) -> Unit) {
+        val mgr = p2pManager ?: return
+        val channel = p2pChannel ?: mgr.initialize(context, Looper.getMainLooper(), null).also {
+            p2pChannel = it
+        }
+        if (p2pReceiver == null) {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(c: Context?, intent: Intent?) {
+                    when (intent?.action) {
+                        WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
+                            runCatching {
+                                mgr.requestPeers(channel) { list ->
+                                    onPeersChanged(list.deviceList.toList())
+                                }
+                            }
+                        }
+                        WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
+                            runCatching {
+                                mgr.requestGroupInfo(channel) { group ->
+                                    if (group != null) {
+                                        onWifiDirectGroupReady(
+                                            group.networkName ?: "",
+                                            group.passphrase ?: "",
+                                            "192.168.49.1"
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            p2pReceiver = receiver
+            val filter = IntentFilter().apply {
+                addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
+                addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
+            }
+            ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        }
+        runCatching { mgr.discoverPeers(channel, null) }
+    }
+
     fun stop() {
         val mgr = nsdManager
         regListener?.let { runCatching { mgr?.unregisterService(it) } }
         discListener?.let { runCatching { mgr?.stopServiceDiscovery(it) } }
         regListener = null
         discListener = null
+        p2pReceiver?.let { runCatching { context.unregisterReceiver(it) } }
+        p2pReceiver = null
     }
 
     fun getAllLocalIpStrings(): Set<String> {

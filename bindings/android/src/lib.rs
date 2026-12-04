@@ -1,13 +1,14 @@
 //! Android JNI bridge connecting Kotlin/Jetpack Compose UI to the Rust XShareEngine.
 
-use jni::objects::{GlobalRef, JClass, JString};
-use jni::sys::{jboolean, jlong};
+use jni::objects::{GlobalRef, JByteArray, JClass, JString};
+use jni::sys::{jboolean, jint, jlong};
 use jni::{JNIEnv, JavaVM};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
 use xsp_engine::{EngineConfig, XShareEngine};
+use xsp_protocol::OsType;
 
 struct AndroidHandle {
     runtime: Runtime,
@@ -173,16 +174,40 @@ pub extern "system" fn Java_com_xshare_app_nativebridge_XShareNative_nativeInjec
 
 #[no_mangle]
 pub extern "system" fn Java_com_xshare_app_nativebridge_XShareNative_nativeConnectPeer(
+    env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    peer_id_hex: JString,
+) -> jboolean {
+    let pin = match env.new_string("") {
+        Ok(s) => s,
+        Err(_) => return 0,
+    };
+    Java_com_xshare_app_nativebridge_XShareNative_nativeConnectPeerWithPin(
+        env,
+        _cls,
+        handle,
+        peer_id_hex,
+        pin,
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_xshare_app_nativebridge_XShareNative_nativeConnectPeerWithPin(
     mut env: JNIEnv,
     _cls: JClass,
     handle: jlong,
     peer_id_hex: JString,
+    pin_4digit: JString,
 ) -> jboolean {
     if handle == 0 {
         return 0;
     }
     let h = unsafe { &*(handle as *const AndroidHandle) };
     let Ok(hx): Result<String, _> = env.get_string(&peer_id_hex).map(Into::into) else {
+        return 0;
+    };
+    let Ok(pin): Result<String, _> = env.get_string(&pin_4digit).map(Into::into) else {
         return 0;
     };
     if hx.len() != 32 {
@@ -197,7 +222,129 @@ pub extern "system" fn Java_com_xshare_app_nativebridge_XShareNative_nativeConne
         return 0;
     }
     let eng = h.engine.clone();
-    u8::from(h.runtime.block_on(eng.connect_peer(id)).is_ok())
+    u8::from(h.runtime.block_on(eng.connect_peer(id, &pin)).is_ok())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_xshare_app_nativebridge_XShareNative_nativeGetPairPin(
+    env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jni::sys::jstring {
+    if handle == 0 {
+        return std::ptr::null_mut();
+    }
+    let h = unsafe { &*(handle as *const AndroidHandle) };
+    let pin = h.runtime.block_on(h.engine.pair_pin());
+    env.new_string(pin)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_xshare_app_nativebridge_XShareNative_nativeRegeneratePairPin(
+    env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jni::sys::jstring {
+    if handle == 0 {
+        return std::ptr::null_mut();
+    }
+    let h = unsafe { &*(handle as *const AndroidHandle) };
+    let pin = h.runtime.block_on(h.engine.regenerate_pair_pin());
+    env.new_string(pin)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_xshare_app_nativebridge_XShareNative_nativeInjectBlePeer(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    device_id_hex: JString,
+    device_name: JString,
+    os_type: jint,
+    ble_address: JString,
+    wifi_ip_port: JString,
+    signal_quality: jint,
+) {
+    if handle == 0 {
+        return;
+    }
+    let h = unsafe { &*(handle as *const AndroidHandle) };
+    let Ok(id_hex): Result<String, _> = env.get_string(&device_id_hex).map(Into::into) else { return };
+    let Ok(name): Result<String, _> = env.get_string(&device_name).map(Into::into) else { return };
+    let Ok(ble_addr): Result<String, _> = env.get_string(&ble_address).map(Into::into) else { return };
+    let wifi_str: String = env.get_string(&wifi_ip_port).map(Into::into).unwrap_or_default();
+    if id_hex.len() != 32 {
+        return;
+    }
+    let mut id = [0u8; 16];
+    for (i, b) in id.iter_mut().enumerate() {
+        let Ok(v) = u8::from_str_radix(&id_hex[i * 2..i * 2 + 2], 16) else { return };
+        *b = v;
+    }
+    let wifi_addr = wifi_str.parse::<SocketAddr>().ok();
+    h.engine.inject_ble_peer(
+        id,
+        name,
+        OsType::from(os_type.clamp(0, 255) as u8),
+        ble_addr,
+        wifi_addr,
+        signal_quality.clamp(1, 100) as u8,
+    );
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_xshare_app_nativebridge_XShareNative_nativeOnBleServerConnected(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    ble_address: JString,
+) {
+    if handle == 0 {
+        return;
+    }
+    let h = unsafe { &*(handle as *const AndroidHandle) };
+    let Ok(addr): Result<String, _> = env.get_string(&ble_address).map(Into::into) else { return };
+    h.runtime.block_on(h.engine.clone().on_ble_server_connected(addr));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_xshare_app_nativebridge_XShareNative_nativeOnBleDataReceived(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    ble_address: JString,
+    as_server: jboolean,
+    data: JByteArray,
+) {
+    if handle == 0 {
+        return;
+    }
+    let h = unsafe { &*(handle as *const AndroidHandle) };
+    let Ok(addr): Result<String, _> = env.get_string(&ble_address).map(Into::into) else { return };
+    let Ok(bytes) = env.convert_byte_array(&data) else { return };
+    h.runtime
+        .block_on(h.engine.on_ble_data_received(&addr, as_server != 0, bytes));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_xshare_app_nativebridge_XShareNative_nativeOnBleDisconnected(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    ble_address: JString,
+    as_server: jboolean,
+) {
+    if handle == 0 {
+        return;
+    }
+    let h = unsafe { &*(handle as *const AndroidHandle) };
+    let Ok(addr): Result<String, _> = env.get_string(&ble_address).map(Into::into) else { return };
+    h.runtime
+        .block_on(h.engine.on_ble_disconnected(&addr, as_server != 0));
 }
 
 #[no_mangle]

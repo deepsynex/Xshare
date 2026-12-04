@@ -1,4 +1,5 @@
 import CoreBluetooth
+import CryptoKit
 import Darwin
 import Foundation
 import Network
@@ -25,12 +26,109 @@ public struct DiscoveredPeer: Identifiable, Equatable, Sendable {
     public var transportLabel: String
     public var lastSeenMs: UInt64
     public var isVerified: Bool = false
+    public var blePeripheralId: String? = nil
+}
+
+/// Full-duplex CoreBluetooth GATT byte stream channel bridging XSP v1.0 frames without Wi-Fi.
+public final class BleGattByteChannel: @unchecked Sendable {
+    private let lock = NSLock()
+    private var inboundBuffer = Data()
+    private var closed = false
+    private var terminalError: Error?
+    private var waiter: (need: Int, cont: CheckedContinuation<Data, Error>)?
+    private let sendHandler: @Sendable (Data) -> Void
+    private let closeHandler: @Sendable () -> Void
+
+    public init(sendHandler: @escaping @Sendable (Data) -> Void, closeHandler: @escaping @Sendable () -> Void) {
+        self.sendHandler = sendHandler
+        self.closeHandler = closeHandler
+    }
+
+    public func pushInbound(_ chunk: Data) {
+        guard !chunk.isEmpty else { return }
+        var readyCont: CheckedContinuation<Data, Error>?
+        var resultData: Data?
+        lock.lock()
+        inboundBuffer.append(chunk)
+        if let w = waiter, inboundBuffer.count >= w.need {
+            resultData = Data(inboundBuffer.prefix(w.need))
+            inboundBuffer.removeFirst(w.need)
+            waiter = nil
+            readyCont = w.cont
+        }
+        lock.unlock()
+        if let cont = readyCont, let data = resultData {
+            cont.resume(returning: data)
+        }
+    }
+
+    public func send(_ data: Data) throws {
+        lock.lock()
+        let isClosed = closed
+        lock.unlock()
+        if isClosed {
+            throw XspProtocolError.malformedFrame("BLE GATT channel closed")
+        }
+        sendHandler(data)
+    }
+
+    public func readExact(_ count: Int) async throws -> Data {
+        if count == 0 { return Data() }
+        return try await withCheckedThrowingContinuation { cont in
+            lock.lock()
+            if inboundBuffer.count >= count {
+                let slice = Data(inboundBuffer.prefix(count))
+                inboundBuffer.removeFirst(count)
+                lock.unlock()
+                cont.resume(returning: slice)
+                return
+            }
+            if closed {
+                let err = terminalError ?? XspProtocolError.malformedFrame("BLE GATT EOF")
+                lock.unlock()
+                cont.resume(throwing: err)
+                return
+            }
+            if let prev = waiter {
+                waiter = nil
+                lock.unlock()
+                prev.cont.resume(throwing: XspProtocolError.malformedFrame("Concurrent BLE read unsupported"))
+                cont.resume(throwing: XspProtocolError.malformedFrame("Concurrent BLE read unsupported"))
+                return
+            }
+            waiter = (count, cont)
+            lock.unlock()
+        }
+    }
+
+    public func close(error: Error? = nil) {
+        var pending: CheckedContinuation<Data, Error>?
+        var shouldNotify = false
+        lock.lock()
+        if !closed {
+            closed = true
+            terminalError = error ?? XspProtocolError.malformedFrame("BLE GATT closed")
+            pending = waiter?.cont
+            waiter = nil
+            shouldNotify = true
+        }
+        lock.unlock()
+        if let pending {
+            pending.resume(throwing: terminalError ?? XspProtocolError.malformedFrame("BLE GATT closed"))
+        }
+        if shouldNotify {
+            closeHandler()
+        }
+    }
 }
 
 /// Coordinates iOS Bonjour (`_xshare._tcp`), BSD UDP multicast/subnet-broadcast XSP discovery (`48554`),
-/// CoreBluetooth 20-byte beacon scanning/advertising, Wi-Fi Aware probing, and NEHotspotConfiguration joining.
-public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralManagerDelegate {
+/// CoreBluetooth GATT offline peer-to-peer transport + discovery, Wi-Fi Aware probing, and NEHotspotConfiguration joining.
+public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate, CBPeripheralManagerDelegate {
     public static let xshareServiceUUID = CBUUID(string: XspConstants.bleServiceUUID)
+    public static let xshareRxCharUUID = CBUUID(string: XspConstants.bleRxCharUUID)
+    public static let xshareTxCharUUID = CBUUID(string: XspConstants.bleTxCharUUID)
+    public static let xshareInfoCharUUID = CBUUID(string: XspConstants.bleInfoCharUUID)
 
     @Published public var peers: [DiscoveredPeer] = []
     @Published public var bleStateText: String = "Checking BLE..."
@@ -38,6 +136,8 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
     @Published public var wifiAwareSupported: Bool = false
     @Published public var localIpv4: String = "Unavailable"
     @Published public var hotspotNotice: String = ""
+
+    public var onIncomingBleChannel: ((String, BleGattByteChannel) -> Void)?
 
     private let identity: XspDeviceIdentity
     private let deviceModelName = AppleWirelessCoordinator.hardwareModel()
@@ -52,6 +152,21 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
     private var udpFd: Int32 = -1
     private var udpRunning = false
     private let udpQueue = DispatchQueue(label: "com.xshare.ios.udp", qos: .utility)
+
+    private var gattServiceAdded = false
+    private var serverTxChar: CBMutableCharacteristic?
+    private var serverRxChar: CBMutableCharacteristic?
+    private var serverInfoChar: CBMutableCharacteristic?
+    private var subscribedCentrals: [String: CBCentral] = [:]
+    private var serverChannels: [String: BleGattByteChannel] = [:]
+    private var serverNotifyQueues: [String: [Data]] = [:]
+
+    private var discoveredPeripherals: [String: CBPeripheral] = [:]
+    private var pendingClientOpens: [String: CheckedContinuation<BleGattByteChannel, Error>] = [:]
+    private var clientRxChars: [String: CBCharacteristic] = [:]
+    private var clientChannels: [String: BleGattByteChannel] = [:]
+    private var clientWriteQueues: [String: [Data]] = [:]
+    private var clientWriteInFlight: Set<String> = []
 
     public init(
         identity: XspDeviceIdentity,
@@ -171,6 +286,9 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
             merged.isVerified = true
             if let idx = self.peers.firstIndex(where: { $0.id == merged.id }) {
                 merged.trusted = self.peers[idx].trusted
+                if merged.blePeripheralId == nil {
+                    merged.blePeripheralId = self.peers[idx].blePeripheralId
+                }
                 self.peers[idx] = merged
             } else {
                 self.peers.insert(merged, at: 0)
@@ -363,6 +481,27 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
         }
     }
 
+    public func openBleClientChannel(peripheralUUID: String) async throws -> BleGattByteChannel {
+        try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.main.async {
+                guard let central = self.central, central.state == .poweredOn,
+                      let periph = self.discoveredPeripherals[peripheralUUID] else {
+                    cont.resume(throwing: XspProtocolError.malformedFrame("BLE peripheral unavailable"))
+                    return
+                }
+                if let prev = self.clientChannels.removeValue(forKey: peripheralUUID) {
+                    prev.close()
+                }
+                self.clientRxChars.removeValue(forKey: peripheralUUID)
+                self.clientWriteQueues.removeValue(forKey: peripheralUUID)
+                self.clientWriteInFlight.remove(peripheralUUID)
+                self.pendingClientOpens[peripheralUUID] = cont
+                periph.delegate = self
+                central.connect(periph, options: nil)
+            }
+        }
+    }
+
     // MARK: - CoreBluetooth
     public func centralManagerDidUpdateState(_ central: CBCentralManager) {
         bleAvailable = (central.state == .poweredOn)
@@ -373,52 +512,312 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
     }
 
     public func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
-        guard let serviceDict = advertisementData[CBAdvertisementDataServiceDataKey] as? [CBUUID: Data],
-              let raw = serviceDict[Self.xshareServiceUUID],
-              raw.count == 20,
-              raw[0] == 0x58, raw[1] == 0x53, raw[2] == 0x10 else { return }
+        let advName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name
+        let periphUUID = peripheral.identifier.uuidString
+        discoveredPeripherals[periphUUID] = peripheral
 
-        let os = XspOsType(rawValue: raw[3]) ?? .unknown
-        let prefix = raw[4..<12]
-        let port = raw.readUInt16BE(at: 13)
-        let ipBytes = raw[15..<19]
-        guard ipBytes.contains(where: { $0 != 0 }), port > 0 else { return }
-        let ipStr = ipBytes.map(String.init).joined(separator: ".")
-        let fullId = prefix.padded(to: 16)
-        if isSelfPeer(deviceId: fullId, deviceIdHex: prefix.hexString, host: ipStr, quicPort: port, tcpPort: XspConstants.tcpPort) {
+        if let serviceDict = advertisementData[CBAdvertisementDataServiceDataKey] as? [CBUUID: Data],
+           let raw = serviceDict[Self.xshareServiceUUID],
+           raw.count == 20,
+           raw[0] == 0x58, raw[1] == 0x53, raw[2] == 0x10 {
+            let os = XspOsType(rawValue: raw[3]) ?? .unknown
+            let prefix = raw[4..<12]
+            let port = raw.readUInt16BE(at: 13)
+            let ipBytes = raw[15..<19]
+            let hasIp = ipBytes.contains(where: { $0 != 0 }) && port > 0
+            let host = hasIp ? ipBytes.map(String.init).joined(separator: ".") : "ble://\(periphUUID)"
+            let fullId = prefix.padded(to: 16)
+            if isSelfPeer(deviceId: fullId, deviceIdHex: prefix.hexString, host: host, quicPort: hasIp ? port : 0, tcpPort: hasIp ? XspConstants.tcpPort : 0) {
+                return
+            }
+            let peer = DiscoveredPeer(
+                deviceId: fullId,
+                deviceIdHex: fullId.hexString,
+                deviceName: advName ?? (hasIp ? "BLE \(os.displayName) (\(prefix.hexString.prefix(6)))" : "Offline BLE (\(prefix.hexString.prefix(6)))"),
+                deviceModel: hasIp ? os.displayName : "Bluetooth BLE (Offline P2P)",
+                osType: os,
+                host: host,
+                quicPort: port,
+                tcpPort: XspConstants.tcpPort,
+                maxStreams: 8,
+                maxChunkSize: XspConstants.defaultChunkSize,
+                trusted: false,
+                signalQuality: max(10, min(100, 100 + RSSI.intValue)),
+                transportLabel: hasIp ? "BLE + Wi-Fi" : "Bluetooth BLE (Offline P2P)",
+                lastSeenMs: UInt64(Date().timeIntervalSince1970 * 1000),
+                isVerified: false,
+                blePeripheralId: periphUUID
+            )
+            upsertPeer(peer)
             return
         }
+
+        // Other iPhones/iPads advertise ServiceUUID + LocalName without ServiceData.
+        let advertisedUuids = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
+        guard advertisedUuids.contains(Self.xshareServiceUUID) else { return }
+        let digest = SHA256.hash(data: Data("BLE:\(periphUUID)".utf8))
+        let prefix = Data(digest.prefix(8))
+        let fullId = prefix.padded(to: 16)
+        let host = "ble://\(periphUUID)"
         let peer = DiscoveredPeer(
             deviceId: fullId,
             deviceIdHex: fullId.hexString,
-            deviceName: peripheral.name ?? "BLE \(os.displayName) (\(prefix.hexString.prefix(6)))",
-            deviceModel: os.displayName,
-            osType: os,
-            host: ipStr,
-            quicPort: port,
+            deviceName: advName ?? "iOS BLE (\(prefix.hexString.prefix(6)))",
+            deviceModel: "Bluetooth BLE (Offline P2P)",
+            osType: .iOS,
+            host: host,
+            quicPort: XspConstants.quicPort,
             tcpPort: XspConstants.tcpPort,
             maxStreams: 8,
             maxChunkSize: XspConstants.defaultChunkSize,
             trusted: false,
             signalQuality: max(10, min(100, 100 + RSSI.intValue)),
-            transportLabel: "BLE + Wi-Fi",
+            transportLabel: "Bluetooth BLE (Offline P2P)",
             lastSeenMs: UInt64(Date().timeIntervalSince1970 * 1000),
-            isVerified: false
+            isVerified: false,
+            blePeripheralId: periphUUID
         )
         upsertPeer(peer)
     }
 
-    public func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
-        if peripheral.state == .poweredOn && isDiscoverableProvider() {
-            advertiseBleBeacon()
+    public func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        peripheral.discoverServices([Self.xshareServiceUUID])
+    }
+
+    public func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        let uid = peripheral.identifier.uuidString
+        if let cont = pendingClientOpens.removeValue(forKey: uid) {
+            cont.resume(throwing: error ?? XspProtocolError.malformedFrame("BLE connect failed"))
         }
+        clientChannels.removeValue(forKey: uid)?.close(error: error)
+    }
+
+    public func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        let uid = peripheral.identifier.uuidString
+        if let cont = pendingClientOpens.removeValue(forKey: uid) {
+            cont.resume(throwing: error ?? XspProtocolError.malformedFrame("BLE disconnected"))
+        }
+        clientChannels.removeValue(forKey: uid)?.close(error: error)
+    }
+
+    public func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        let uid = peripheral.identifier.uuidString
+        guard error == nil, let svc = peripheral.services?.first(where: { $0.uuid == Self.xshareServiceUUID }) else {
+            if let cont = pendingClientOpens.removeValue(forKey: uid) {
+                cont.resume(throwing: error ?? XspProtocolError.malformedFrame("XShare GATT service missing"))
+            }
+            return
+        }
+        peripheral.discoverCharacteristics([Self.xshareRxCharUUID, Self.xshareTxCharUUID], for: svc)
+    }
+
+    public func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        let uid = peripheral.identifier.uuidString
+        guard error == nil,
+              let rx = service.characteristics?.first(where: { $0.uuid == Self.xshareRxCharUUID }),
+              let tx = service.characteristics?.first(where: { $0.uuid == Self.xshareTxCharUUID }) else {
+            if let cont = pendingClientOpens.removeValue(forKey: uid) {
+                cont.resume(throwing: error ?? XspProtocolError.malformedFrame("XShare GATT RX/TX missing"))
+            }
+            return
+        }
+        clientRxChars[uid] = rx
+        peripheral.setNotifyValue(true, for: tx)
+    }
+
+    public func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        let uid = peripheral.identifier.uuidString
+        guard characteristic.uuid == Self.xshareTxCharUUID else { return }
+        guard let cont = pendingClientOpens.removeValue(forKey: uid) else { return }
+        if let error {
+            cont.resume(throwing: error)
+            return
+        }
+        let channel = BleGattByteChannel(
+            sendHandler: { [weak self] bytes in
+                DispatchQueue.main.async {
+                    self?.enqueueClientWrite(uid: uid, data: bytes)
+                }
+            },
+            closeHandler: { [weak self] in
+                DispatchQueue.main.async {
+                    if let p = self?.discoveredPeripherals[uid] {
+                        self?.central?.cancelPeripheralConnection(p)
+                    }
+                    self?.clientChannels.removeValue(forKey: uid)
+                    self?.clientWriteQueues.removeValue(forKey: uid)
+                    self?.clientWriteInFlight.remove(uid)
+                }
+            }
+        )
+        clientChannels[uid] = channel
+        cont.resume(returning: channel)
+    }
+
+    public func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        let uid = peripheral.identifier.uuidString
+        clientWriteInFlight.remove(uid)
+        if let error {
+            clientChannels.removeValue(forKey: uid)?.close(error: error)
+            return
+        }
+        flushClientWriteQueue(uid: uid)
+    }
+
+    public func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard error == nil, characteristic.uuid == Self.xshareTxCharUUID, let val = characteristic.value else { return }
+        clientChannels[peripheral.identifier.uuidString]?.pushInbound(val)
+    }
+
+    private func enqueueClientWrite(uid: String, data: Data) {
+        guard !data.isEmpty, let periph = discoveredPeripherals[uid] else { return }
+        let maxLen = max(20, min(180, periph.maximumWriteValueLength(for: .withResponse)))
+        var q = clientWriteQueues[uid] ?? []
+        var offset = 0
+        while offset < data.count {
+            let end = min(data.count, offset + maxLen)
+            q.append(data.subdata(in: offset..<end))
+            offset = end
+        }
+        clientWriteQueues[uid] = q
+        flushClientWriteQueue(uid: uid)
+    }
+
+    private func flushClientWriteQueue(uid: String) {
+        guard !clientWriteInFlight.contains(uid),
+              var q = clientWriteQueues[uid], !q.isEmpty,
+              let periph = discoveredPeripherals[uid],
+              let rx = clientRxChars[uid] else { return }
+        let next = q.removeFirst()
+        clientWriteQueues[uid] = q
+        clientWriteInFlight.insert(uid)
+        periph.writeValue(next, for: rx, type: .withResponse)
+    }
+
+    public func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
+        if peripheral.state == .poweredOn {
+            setupGattServiceIfNeeded(peripheral)
+            if isDiscoverableProvider() {
+                advertiseBleBeacon()
+            }
+        }
+    }
+
+    private func setupGattServiceIfNeeded(_ pm: CBPeripheralManager) {
+        guard !gattServiceAdded else { return }
+        let rx = CBMutableCharacteristic(type: Self.xshareRxCharUUID, properties: [.write, .writeWithoutResponse], value: nil, permissions: [.writeable])
+        let tx = CBMutableCharacteristic(type: Self.xshareTxCharUUID, properties: [.notify, .indicate, .read], value: nil, permissions: [.readable])
+        let info = CBMutableCharacteristic(type: Self.xshareInfoCharUUID, properties: [.read], value: nil, permissions: [.readable])
+        let service = CBMutableService(type: Self.xshareServiceUUID, primary: true)
+        service.characteristics = [rx, tx, info]
+        serverRxChar = rx
+        serverTxChar = tx
+        serverInfoChar = info
+        gattServiceAdded = true
+        pm.add(service)
+    }
+
+    public func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
+        if request.characteristic.uuid == Self.xshareInfoCharUUID {
+            let infoData = buildInfoCharacteristicData()
+            if request.offset <= infoData.count {
+                request.value = infoData.subdata(in: request.offset..<infoData.count)
+                peripheral.respond(to: request, withResult: .success)
+                return
+            }
+        }
+        peripheral.respond(to: request, withResult: .invalidOffset)
+    }
+
+    public func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
+        guard characteristic.uuid == Self.xshareTxCharUUID else { return }
+        subscribedCentrals[central.identifier.uuidString] = central
+        _ = getOrCreateServerChannel(for: central)
+    }
+
+    public func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
+        for req in requests where req.characteristic.uuid == Self.xshareRxCharUUID {
+            subscribedCentrals[req.central.identifier.uuidString] = req.central
+            let channel = getOrCreateServerChannel(for: req.central)
+            if let data = req.value, !data.isEmpty {
+                channel.pushInbound(data)
+            }
+        }
+        if let first = requests.first {
+            peripheral.respond(to: first, withResult: .success)
+        }
+    }
+
+    public func peripheralManagerIsReady(toUpdateSubscribers peripheral: CBPeripheralManager) {
+        for uid in Array(serverNotifyQueues.keys) {
+            flushServerNotifyQueue(centralId: uid)
+        }
+    }
+
+    private func getOrCreateServerChannel(for central: CBCentral) -> BleGattByteChannel {
+        let uid = central.identifier.uuidString
+        if let existing = serverChannels[uid] { return existing }
+        let channel = BleGattByteChannel(
+            sendHandler: { [weak self] bytes in
+                DispatchQueue.main.async {
+                    self?.enqueueServerNotify(centralId: uid, data: bytes)
+                }
+            },
+            closeHandler: { [weak self] in
+                DispatchQueue.main.async {
+                    self?.serverChannels.removeValue(forKey: uid)
+                    self?.serverNotifyQueues.removeValue(forKey: uid)
+                }
+            }
+        )
+        serverChannels[uid] = channel
+        onIncomingBleChannel?(uid, channel)
+        return channel
+    }
+
+    private func enqueueServerNotify(centralId: String, data: Data) {
+        guard !data.isEmpty else { return }
+        let maxLen = max(20, min(180, subscribedCentrals[centralId]?.maximumUpdateValueLength ?? 20))
+        var q = serverNotifyQueues[centralId] ?? []
+        var offset = 0
+        while offset < data.count {
+            let end = min(data.count, offset + maxLen)
+            q.append(data.subdata(in: offset..<end))
+            offset = end
+        }
+        serverNotifyQueues[centralId] = q
+        flushServerNotifyQueue(centralId: centralId)
+    }
+
+    private func flushServerNotifyQueue(centralId: String) {
+        guard let pm = peripheral, let tx = serverTxChar,
+              let central = subscribedCentrals[centralId],
+              var q = serverNotifyQueues[centralId] else { return }
+        while !q.isEmpty {
+            let chunk = q[0]
+            let ok = pm.updateValue(chunk, for: tx, onSubscribedCentrals: [central])
+            if !ok { break }
+            q.removeFirst()
+        }
+        serverNotifyQueues[centralId] = q
+    }
+
+    private func buildInfoCharacteristicData() -> Data {
+        var out = Data([0x58, 0x53, 0x10, XspOsType.iOS.rawValue])
+        out.append(identity.deviceId.prefix(16).padded(to: 16))
+        out.appendBE(quicPortProvider())
+        let parts = Self.primaryWifiAddressAndBroadcast()?.ip.split(separator: ".").compactMap { UInt8($0) } ?? [0, 0, 0, 0]
+        if parts.count == 4 { out.append(contentsOf: parts) }
+        else { out.append(Data(repeating: 0, count: 4)) }
+        let nameData = Data(deviceNameProvider().utf8)
+        out.appendBE(UInt16(min(nameData.count, 128)))
+        out.append(nameData.prefix(128))
+        return out
     }
 
     private func advertiseBleBeacon() {
         peripheral?.stopAdvertising()
         guard isDiscoverableProvider() else { return }
-        // CoreBluetooth on iOS limits peripheral advertisements to ServiceUUID + LocalName in public APIs;
-        // full XSP endpoints are advertised simultaneously via UDP 48554 and Bonjour `_xshare._tcp`.
         peripheral?.startAdvertising([
             CBAdvertisementDataServiceUUIDsKey: [Self.xshareServiceUUID],
             CBAdvertisementDataLocalNameKey: String(deviceNameProvider().prefix(18)),

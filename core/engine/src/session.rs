@@ -16,8 +16,8 @@ use xsp_file_transfer::{
 };
 use xsp_protocol::{
     ChunkAckPayload, ChunkAckStatus, DataChunkPayload, FileCompletePayload, FileOfferEntry,
-    FileVerifiedPayload, ResumeFileEntry, TransferAcceptPayload, TransferOfferPayload, XspFrame,
-    XspPayload, FLAG_ACK_REQUESTED, FLAG_FINAL_ITEM,
+    FileVerifiedPayload, PairCompletePayload, ResumeFileEntry, TransferAcceptPayload,
+    TransferOfferPayload, XspFrame, XspPayload, FLAG_ACK_REQUESTED, FLAG_FINAL_ITEM,
 };
 use xsp_security::{resolve_safe_destination, ReplayGuard};
 use xsp_transport::{BiStream, XspConnection};
@@ -34,20 +34,72 @@ pub async fn run_sender_session(
     transfer_id: [u8; 16],
     sources: Arc<Vec<TransferSourceFile>>,
     offers: Arc<Vec<FileOfferEntry>>,
-    mut pause_rx: tokio::sync::watch::Receiver<bool>,
+    pause_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), EngineError> {
     let total_bytes: u64 = sources.iter().map(|s| s.size_bytes).sum();
-    let tuning = AdaptiveTuning::for_total_bytes(total_bytes, peer.max_streams, peer.max_chunk_size);
+    if let Some(ble_ctrl) = engine.borrow_active_ble_ctrl(&peer.device_id).await {
+        let mut guard = ble_ctrl.lock().await;
+        let tuning = AdaptiveTuning::for_total_bytes(
+            total_bytes,
+            1,
+            peer.max_chunk_size.min(65536),
+        );
+        return run_sender_on_ctrl(
+            engine,
+            None,
+            &mut guard,
+            &peer,
+            transfer_id,
+            sources,
+            offers,
+            pause_rx,
+            tuning.chunk_size.min(65536),
+        )
+        .await;
+    }
+
     let (conn, mut ctrl) = engine.connect_and_handshake(&peer).await?;
     let conn = Arc::new(conn);
+    let tuning = AdaptiveTuning::for_total_bytes(total_bytes, peer.max_streams, peer.max_chunk_size);
+    let chunk_sz = if conn.transport_kind() == xsp_discovery::TransportKind::BluetoothGatt {
+        tuning.chunk_size.min(65536)
+    } else {
+        tuning.chunk_size
+    };
+    run_sender_on_ctrl(
+        engine,
+        Some(&conn),
+        &mut ctrl,
+        &peer,
+        transfer_id,
+        sources,
+        offers,
+        pause_rx,
+        chunk_sz,
+    )
+    .await
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn run_sender_on_ctrl(
+    engine: Arc<XShareEngine>,
+    conn: Option<&Arc<XspConnection>>,
+    ctrl: &mut BiStream,
+    peer: &DiscoveredPeer,
+    transfer_id: [u8; 16],
+    sources: Arc<Vec<TransferSourceFile>>,
+    offers: Arc<Vec<FileOfferEntry>>,
+    mut pause_rx: tokio::sync::watch::Receiver<bool>,
+    preferred_chunk_size: u32,
+) -> Result<(), EngineError> {
+    let total_bytes: u64 = sources.iter().map(|s| s.size_bytes).sum();
     let cfg = engine.config.read().await.clone();
     let offer = TransferOfferPayload {
         transfer_id,
         expires_at_ms: now_ms() + 120_000,
         total_files: offers.len() as u32,
         total_bytes,
-        preferred_chunk_size: tuning.chunk_size,
+        preferred_chunk_size,
         sender_name: cfg.device_name,
         files: (*offers).clone(),
     };
@@ -90,7 +142,7 @@ pub async fn run_sender_session(
     let sent_total = Arc::new(AtomicU64::new(0));
     let tid_hex = xsp_security::identity::encode_hex(&transfer_id);
     let peer_hex = xsp_security::identity::encode_hex(&peer.device_id);
-    let stream_count = if conn.supports_parallel_streams() {
+    let stream_count = if conn.map(|c| c.supports_parallel_streams()).unwrap_or(false) {
         accept.max_parallel_streams.max(1) as usize
     } else {
         1
@@ -107,6 +159,7 @@ pub async fn run_sender_session(
         }
 
         if stream_count > 1 && queue.len() > 1 {
+            let conn = conn.expect("parallel streams imply QUIC connection");
             let shared_q = Arc::new(Mutex::new(queue));
             let mut handles = Vec::with_capacity(stream_count);
             for _ in 0..stream_count {
@@ -163,7 +216,7 @@ pub async fn run_sender_session(
                 }
                 send_single_chunk(
                     &engine,
-                    &mut ctrl,
+                    ctrl,
                     transfer_id,
                     src,
                     chunk_idx,
@@ -402,6 +455,7 @@ async fn process_data_chunk(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_receiver_session(
     engine: Arc<XShareEngine>,
     conn: XspConnection,
@@ -409,15 +463,22 @@ pub async fn run_receiver_session(
     peer_id: [u8; 16],
     peer_pubkey: [u8; 32],
     sas_code: String,
+    shared_secret: [u8; 32],
+    client_nonce: [u8; 32],
+    server_nonce: [u8; 32],
 ) -> Result<(), EngineError> {
+    let conn = Arc::new(conn);
+    let is_ble_persistent = conn.transport_kind() == xsp_discovery::TransportKind::BluetoothGatt;
     let mut replay = ReplayGuard::new();
-    let mut was_connected_ping = false;
+    let mut emitted_connected = false;
+    let mut pin_verified = engine.is_peer_pin_verified(&peer_id).await;
     let peer_hex_id = xsp_security::identity::encode_hex(&peer_id);
 
+    'session_outer: loop {
     let offer = loop {
         let frame = match ctrl.read_frame().await {
             Ok(f) => f,
-            Err(_) if was_connected_ping => {
+            Err(_) if emitted_connected => {
                 let _ = engine.events_tx.send(EngineEvent::PeerDisconnected {
                     peer_device_id_hex: peer_hex_id,
                     reason: "Peer closed connection".to_owned(),
@@ -432,7 +493,59 @@ pub async fn run_receiver_session(
             now_ms(),
         )?;
         match frame.payload {
+            XspPayload::PairRequest(req) => {
+                xsp_security::pairing::verify_pair_request_sig(
+                    &peer_pubkey,
+                    &req.pairing_id,
+                    &req.sas_commitment_sha256,
+                    &req.initiator_nonce,
+                    &req.signature,
+                )?;
+                let current_pin = engine.pair_pin().await;
+                let expected = xsp_security::pairing::pin_commitment(
+                    &shared_secret,
+                    &client_nonce,
+                    &server_nonce,
+                    &current_pin,
+                );
+                let matched = expected
+                    .iter()
+                    .zip(req.sas_commitment_sha256.iter())
+                    .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                    == 0;
+                let pc = XspFrame::new(
+                    0,
+                    new_msg_id(),
+                    engine.identity.device_id,
+                    peer_id,
+                    now_ms(),
+                    XspPayload::PairComplete(PairCompletePayload {
+                        pairing_id: req.pairing_id,
+                        status: if matched { 0 } else { 1 },
+                        trusted: matched,
+                    }),
+                );
+                ctrl.write_frame(&pc).await?;
+                if !matched {
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    return Err(EngineError::Rejected("Incorrect 4-digit PIN".to_owned()));
+                }
+                pin_verified = true;
+                let remote = conn.remote_addr();
+                let ble_id = conn.ble_identifier().map(str::to_owned);
+                let label = if let Some(ref b) = ble_id {
+                    format!("BLE {b}")
+                } else {
+                    remote.ip().to_string()
+                };
+                engine
+                    .mark_peer_pin_verified(peer_id, peer_pubkey, &label)
+                    .await;
+            }
             XspPayload::Ping(nonce) => {
+                if !pin_verified {
+                    return Err(EngineError::Rejected("4-digit PIN required before connection".to_owned()));
+                }
                 let pong = XspFrame::new(
                     0,
                     new_msg_id(),
@@ -442,12 +555,15 @@ pub async fn run_receiver_session(
                     XspPayload::Pong(nonce),
                 );
                 ctrl.write_frame(&pong).await?;
-                if !was_connected_ping && peer_id != engine.identity.device_id {
-                    was_connected_ping = true;
+                if !emitted_connected && peer_id != engine.identity.device_id {
+                    emitted_connected = true;
                     let remote = conn.remote_addr();
+                    let ble_id = conn.ble_identifier().map(str::to_owned);
                     let t_kind = conn.transport_kind();
                     let t_label = match t_kind {
                         xsp_discovery::TransportKind::LanQuic => "QUIC TLS 1.3".to_owned(),
+                        xsp_discovery::TransportKind::WifiDirect => "Wi-Fi Direct QUIC".to_owned(),
+                        xsp_discovery::TransportKind::BluetoothGatt => "Bluetooth BLE (Offline P2P)".to_owned(),
                         _ => "TCP TLS 1.3".to_owned(),
                     };
                     let peer_obj = {
@@ -455,24 +571,44 @@ pub async fn run_receiver_session(
                         let mut base = reg.get(&peer_id).cloned().unwrap_or_else(|| DiscoveredPeer {
                             device_id: peer_id,
                             ed25519_pubkey: Some(peer_pubkey),
-                            device_name: format!("Peer ({})", remote.ip()),
+                            device_name: if let Some(ref bid) = ble_id {
+                                format!("BLE Peer ({})", bid.chars().take(8).collect::<String>())
+                            } else {
+                                format!("Peer ({})", remote.ip())
+                            },
                             device_model: "XShare Device".to_owned(),
                             os_type: xsp_protocol::OsType::Unknown,
-                            transport_mask: xsp_protocol::TRANSPORT_QUIC_LAN | xsp_protocol::TRANSPORT_TCP_TLS,
+                            transport_mask: if ble_id.is_some() {
+                                xsp_protocol::TRANSPORT_BLE
+                            } else {
+                                xsp_protocol::TRANSPORT_QUIC_LAN | xsp_protocol::TRANSPORT_TCP_TLS
+                            },
                             max_streams: 8,
                             max_chunk_size: xsp_protocol::XSP_DEFAULT_CHUNK_SIZE,
-                            trusted: false,
+                            trusted: true,
                             last_seen_ms: now_ms(),
-                            endpoints: vec![xsp_discovery::TransportEndpoint {
-                                kind: xsp_discovery::TransportKind::LanQuic,
-                                addr: Some(std::net::SocketAddr::new(remote.ip(), 48555)),
-                                ble_identifier: None,
-                                signal_quality: 95,
-                            }],
+                            endpoints: if let Some(ref bid) = ble_id {
+                                vec![xsp_discovery::TransportEndpoint {
+                                    kind: xsp_discovery::TransportKind::BluetoothGatt,
+                                    addr: None,
+                                    ble_identifier: Some(bid.clone()),
+                                    signal_quality: 90,
+                                }]
+                            } else {
+                                vec![xsp_discovery::TransportEndpoint {
+                                    kind: xsp_discovery::TransportKind::LanQuic,
+                                    addr: Some(std::net::SocketAddr::new(remote.ip(), 48555)),
+                                    ble_identifier: None,
+                                    signal_quality: 95,
+                                }]
+                            },
                         });
                         base.ed25519_pubkey = Some(peer_pubkey);
+                        base.trusted = true;
                         base.last_seen_ms = now_ms();
-                        reg.remove_synthetic_matching_addr(remote, &peer_id);
+                        if remote.port() > 0 {
+                            reg.remove_synthetic_matching_addr(remote, &peer_id);
+                        }
                         reg.upsert_endpoint(base.clone());
                         base
                     };
@@ -483,11 +619,24 @@ pub async fn run_receiver_session(
                     });
                 }
             }
-            XspPayload::TransferOffer(offer) => break offer,
+            XspPayload::TransferOffer(offer) => {
+                if !pin_verified {
+                    let rej = make_reject_frame(
+                        engine.identity.device_id,
+                        peer_id,
+                        offer.transfer_id,
+                        1007,
+                        "4-digit PIN pairing required before transfer",
+                    );
+                    let _ = ctrl.write_frame(&rej).await;
+                    return Err(EngineError::Rejected("4-digit PIN pairing required".to_owned()));
+                }
+                break offer;
+            }
             XspPayload::TransferCancel(_) => return Ok(()),
             _ => {
                 return Err(EngineError::Protocol(
-                    xsp_protocol::ProtocolError::MalformedFrame("expected TransferOffer or Ping"),
+                    xsp_protocol::ProtocolError::MalformedFrame("expected PairRequest, Ping, or TransferOffer"),
                 ));
             }
         }
@@ -603,7 +752,6 @@ pub async fn run_receiver_session(
     }));
 
     // Accept parallel QUIC data streams in background if supported by transport.
-    let conn = Arc::new(conn);
     let data_task = if conn.supports_parallel_streams() {
         let c = conn.clone();
         let st = shared_state.clone();
@@ -714,6 +862,12 @@ pub async fn run_receiver_session(
     }
     if let Some(t) = data_task {
         t.abort();
+    }
+    if is_ble_persistent {
+        replay = std::mem::take(&mut shared_state.lock().await.replay);
+        continue 'session_outer;
+    }
+    break;
     }
     Ok(())
 }

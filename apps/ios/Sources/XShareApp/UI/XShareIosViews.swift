@@ -116,6 +116,9 @@ private struct ConnectDeviceView: View {
     @State private var manualIp = ""
     @State private var hotspotSsid = ""
     @State private var hotspotPass = ""
+    @State private var pinPromptPeer: DiscoveredPeer?
+    @State private var pinInput = ""
+    @State private var showPinPrompt = false
 
     var body: some View {
         NavigationStack {
@@ -127,13 +130,28 @@ private struct ConnectDeviceView: View {
                 }
 
                 Section {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 8) {
                         Text("Your Device: \(engine.deviceName)")
                             .font(.headline).foregroundColor(.white)
                         Text("IP: \(wireless.localIpv4) • \(wireless.bleStateText) • QUIC :\(engine.listeningQuicPort)")
                             .font(.caption).foregroundColor(.white.opacity(0.85))
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("YOUR 4-DIGIT PAIR PIN")
+                                    .font(.caption2).foregroundColor(.white.opacity(0.75))
+                                Text(engine.pairingPin)
+                                    .font(.title2.monospacedDigit()).bold().foregroundColor(.white)
+                            }
+                            Spacer()
+                            Button("New PIN") { engine.regeneratePairingPin() }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                        }
+                        .padding(10)
+                        .background(Color.black.opacity(0.25))
+                        .cornerRadius(12)
                         Text(engine.statusBanner)
-                            .font(.caption2).foregroundColor(.white.opacity(0.75))
+                            .font(.caption2).foregroundColor(.white.opacity(0.85))
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(14)
@@ -145,7 +163,7 @@ private struct ConnectDeviceView: View {
 
                 Section("Nearby Devices (\(wireless.peers.count))") {
                     if wireless.peers.isEmpty {
-                        Text("Scanning BLE, Bonjour (_xshare._tcp) & UDP 48554 for other XShare devices. Your own iPhone is filtered out.")
+                        Text("Scanning BLE (works even with Wi-Fi OFF), Bonjour & UDP 48554. Your own iPhone is filtered out.")
                             .font(.footnote)
                             .foregroundColor(.secondary)
                             .listRowBackground(XSharePalette.card)
@@ -156,7 +174,11 @@ private struct ConnectDeviceView: View {
                                 peer: peer,
                                 isConnected: isConnected,
                                 isBusy: engine.isConnecting,
-                                onConnect: { engine.connectToPeer(peer) },
+                                onConnect: {
+                                    pinPromptPeer = peer
+                                    pinInput = ""
+                                    showPinPrompt = true
+                                },
                                 onDisconnect: { engine.disconnectPeer() }
                             )
                             .listRowBackground(XSharePalette.card)
@@ -170,7 +192,9 @@ private struct ConnectDeviceView: View {
                             .keyboardType(.decimalPad)
                         Button("Connect") {
                             if let peer = wireless.injectDirectPeer(host: manualIp) {
-                                engine.connectToPeer(peer)
+                                pinPromptPeer = peer
+                                pinInput = ""
+                                showPinPrompt = true
                             }
                             manualIp = ""
                         }
@@ -196,6 +220,19 @@ private struct ConnectDeviceView: View {
             .navigationTitle("XShare")
             .toolbar {
                 Button { wireless.refreshDiscovery() } label: { Image(systemName: "arrow.clockwise") }
+            }
+            .alert("4-Digit P2P Pair PIN", isPresented: $showPinPrompt) {
+                TextField("4-digit PIN (e.g. 4829)", text: $pinInput)
+                    .keyboardType(.numberPad)
+                Button("Verify & Connect") {
+                    let cleanPin = String(pinInput.filter { $0.isNumber }.prefix(4))
+                    if let target = pinPromptPeer {
+                        engine.connectToPeer(target, pin4Digit: cleanPin)
+                    }
+                }
+                Button("Cancel", role: .cancel) { pinPromptPeer = nil }
+            } message: {
+                Text("Enter the 4-digit PIN shown on \(pinPromptPeer?.deviceName ?? "the other device") to authenticate.")
             }
         }
     }

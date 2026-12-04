@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Net;
 using System.Net.Quic;
 using System.Net.Sockets;
 using System.Runtime.Versioning;
@@ -95,7 +96,14 @@ public sealed class ResumeJournalState
 public sealed class XspTransferEngine : IAsyncDisposable
 {
     private string _deviceName;
+    private string _pairingPin = PinPairing.GeneratePin4Digit();
     public DeviceIdentity Identity { get; }
+    public string PairingPin => _pairingPin;
+    public bool RequirePinForIncoming { get; set; } = true;
+    public IBleGattTransportBridge? BleBridge { get; set; }
+    public event Action<string>? OnPairingPinChanged;
+    private readonly ConcurrentDictionary<string, byte> _pinVerifiedPeersHex = new(StringComparer.OrdinalIgnoreCase);
+    private (SemaphoreSlim Lock, IXspStream Ctrl, string PeerIdHex)? _activeBleControl;
     public string DeviceName
     {
         get => _deviceName;
@@ -171,15 +179,46 @@ public sealed class XspTransferEngine : IAsyncDisposable
         if (_activeCts.TryGetValue(transferIdHex, out var cts)) cts.Cancel();
     }
 
+    public string RegeneratePairingPin()
+    {
+        _pairingPin = PinPairing.GeneratePin4Digit();
+        _pinVerifiedPeersHex.Clear();
+        OnPairingPinChanged?.Invoke(_pairingPin);
+        return _pairingPin;
+    }
+
+    public void SetPairingPin(string pin4Digit)
+    {
+        if (!PinPairing.IsValidPin4Digit(pin4Digit))
+            throw new ArgumentException("Pairing PIN must be exactly 4 digits.", nameof(pin4Digit));
+        _pairingPin = pin4Digit;
+        _pinVerifiedPeersHex.Clear();
+        OnPairingPinChanged?.Invoke(_pairingPin);
+    }
+
+    public Task AcceptIncomingExternalSessionAsync(IXspSession session)
+    {
+        var token = _cts?.Token ?? CancellationToken.None;
+        return Task.Run(async () =>
+        {
+            try { await HandleIncomingSessionAsync(session, token); }
+            catch (Exception ex) { Console.Error.WriteLine($"[BLE RX ERROR] {ex.Message}"); }
+        }, token);
+    }
+
     /// <summary>
-    /// Establishes a single static verified XSP v1.0 connection with Ping/Pong keepalive to one peer.
-    /// Connecting to a new peer cleanly replaces any previous connection.
+    /// Establishes a single static verified XSP v1.0 connection requiring the responder's 4-digit PIN.
+    /// Supports both Wi-Fi QUIC/TCP+TLS and offline BLE GATT when Wi-Fi is disabled.
     /// </summary>
     public async Task<ConnectedPeerSession> ConnectToPeerAsync(
         DiscoveredPeer peer,
+        string pin4Digit,
         bool preferQuic = true,
         CancellationToken ct = default)
     {
+        if (!PinPairing.IsValidPin4Digit(pin4Digit))
+            throw new ArgumentException("Enter the 4-digit PIN shown on the other device.", nameof(pin4Digit));
+
         if (_discovery != null && _discovery.IsSelfPeer(peer.DeviceId, peer.DeviceIdHex, peer.Address, peer.QuicPort, peer.TcpPort))
             throw new InvalidOperationException("Cannot connect to your own device.");
 
@@ -188,12 +227,32 @@ public sealed class XspTransferEngine : IAsyncDisposable
         {
             await DisconnectPeerLockedAsync(emitEvent: true);
 
-            var session = await XspTransport.ConnectBestAsync(peer.Address, peer.QuicPort, peer.TcpPort, preferQuic, ct);
+            IXspSession session = await ConnectTransportSessionAsync(peer, preferQuic, ct);
             IXspStream? ctrl = null;
             try
             {
                 ctrl = await session.OpenStreamAsync(ct);
-                var (actualId, sasCode) = await PerformClientHandshakeAsync(ctrl, peer.DeviceId, ct);
+                var (actualId, sasCode, sharedSecret, clientNonce, serverNonce) =
+                    await PerformClientHandshakeAsync(ctrl, peer.DeviceId, ct);
+
+                byte[] pairingId = RandomNumberGenerator.GetBytes(16);
+                byte[] initNonce = RandomNumberGenerator.GetBytes(32);
+                byte[] commitment = PinPairing.ComputePinCommitment(sharedSecret, clientNonce, serverNonce, pin4Digit);
+                byte[] sig = PinPairing.SignPairRequest(Identity, pairingId, commitment, initNonce);
+                var pairReq = new PairRequestPayload(pairingId, commitment, initNonce, sig);
+                await ctrl.WriteFrameAsync(
+                    MakeFrame(MessageType.PairRequest, XspConstants.FlagAckRequested, actualId, XspCodec.EncodePairRequest(pairReq)),
+                    ct);
+
+                using var pinCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                pinCts.CancelAfter(TimeSpan.FromSeconds(15));
+                var pairResp = await ctrl.ReadFrameAsync(pinCts.Token)
+                    ?? throw new EndOfStreamException("Connection closed awaiting 4-digit PIN response.");
+                if (pairResp.Header.MsgType != MessageType.PairComplete)
+                    throw new InvalidDataException("Expected PairComplete response.");
+                var pc = XspCodec.DecodePairComplete(pairResp.Payload);
+                if (!pc.PairingId.AsSpan().SequenceEqual(pairingId) || pc.Status != 0)
+                    throw new UnauthorizedAccessException("Incorrect 4-digit PIN.");
 
                 byte[] pingPayload = RandomNumberGenerator.GetBytes(8);
                 await ctrl.WriteFrameAsync(MakeFrame(MessageType.Ping, XspConstants.FlagAckRequested, actualId, pingPayload), ct);
@@ -204,16 +263,19 @@ public sealed class XspTransferEngine : IAsyncDisposable
                     throw new InvalidDataException("Invalid Ping/Pong keepalive handshake.");
 
                 string actualHex = Convert.ToHexStringLower(actualId);
+                _pinVerifiedPeersHex[actualHex] = 1;
+                TrustedDeviceIdsHex.Add(actualHex);
+
                 var remoteIp = session.RemoteEndPoint?.Address ?? peer.Address;
-                bool trusted = TrustedDeviceIdsHex.Contains(actualHex);
                 var updatedPeer = peer with
                 {
                     DeviceId = actualId,
                     DeviceIdHex = actualHex,
                     Address = remoteIp,
-                    Trusted = trusted,
+                    Trusted = true,
                     LastSeenMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                    IsVerified = true
+                    IsVerified = true,
+                    BleAddress = session.BleAddress ?? peer.BleAddress
                 };
                 _discovery?.PromoteVerifiedPeer(updatedPeer, peer.DeviceIdHex);
                 if (_discovery != null && _discovery.TryGetPeer(actualHex, out var stored) && stored != null)
@@ -224,7 +286,11 @@ public sealed class XspTransferEngine : IAsyncDisposable
                 _activeConnCts = keepaliveCts;
                 _connectedPeer = connInfo;
 
-                _ = RunConnectedKeepaliveAsync(session, ctrl, actualId, actualHex, keepaliveCts);
+                SemaphoreSlim? bleLock = session.BleAddress != null ? new SemaphoreSlim(1, 1) : null;
+                if (bleLock != null)
+                    _activeBleControl = (bleLock, ctrl, actualHex);
+
+                _ = RunConnectedKeepaliveAsync(session, ctrl, bleLock, actualId, actualHex, keepaliveCts);
                 OnPeerConnected?.Invoke(updatedPeer, sasCode, session.TransportLabel);
                 return connInfo;
             }
@@ -239,6 +305,29 @@ public sealed class XspTransferEngine : IAsyncDisposable
         {
             _connectLock.Release();
         }
+    }
+
+    private async Task<IXspSession> ConnectTransportSessionAsync(DiscoveredPeer peer, bool preferQuic, CancellationToken ct)
+    {
+        bool hasRoutableIp = !peer.Address.Equals(IPAddress.Any) &&
+                             !peer.Address.Equals(IPAddress.None) &&
+                             (peer.QuicPort > 0 || peer.TcpPort > 0);
+        if (hasRoutableIp)
+        {
+            try
+            {
+                return await XspTransport.ConnectBestAsync(peer.Address, peer.QuicPort, peer.TcpPort, preferQuic, ct);
+            }
+            catch when (!string.IsNullOrEmpty(peer.BleAddress) && BleBridge != null)
+            {
+                // Fall back seamlessly to offline BLE GATT if LAN sockets are unreachable.
+            }
+        }
+
+        if (!string.IsNullOrEmpty(peer.BleAddress) && BleBridge != null)
+            return await BleBridge.ConnectClientAsync(peer.BleAddress, ct);
+
+        throw new IOException("No reachable Wi-Fi IP or Bluetooth BLE GATT endpoint for this device.");
     }
 
     public async Task DisconnectPeerAsync()
@@ -258,6 +347,7 @@ public sealed class XspTransferEngine : IAsyncDisposable
     {
         var prevPeer = _connectedPeer;
         _connectedPeer = null;
+        _activeBleControl = null;
         var prevCts = _activeConnCts;
         _activeConnCts = null;
         if (prevCts != null)
@@ -272,6 +362,7 @@ public sealed class XspTransferEngine : IAsyncDisposable
     private async Task RunConnectedKeepaliveAsync(
         IXspSession session,
         IXspStream ctrl,
+        SemaphoreSlim? bleLock,
         byte[] peerId,
         string peerIdHex,
         CancellationTokenSource keepaliveCts)
@@ -285,13 +376,22 @@ public sealed class XspTransferEngine : IAsyncDisposable
                 while (!token.IsCancellationRequested)
                 {
                     await Task.Delay(TimeSpan.FromSeconds(12), token);
-                    byte[] nonce = RandomNumberGenerator.GetBytes(8);
-                    await ctrl.WriteFrameAsync(MakeFrame(MessageType.Ping, XspConstants.FlagAckRequested, peerId, nonce), token);
-                    using var respCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                    respCts.CancelAfter(TimeSpan.FromSeconds(8));
-                    var pong = await ctrl.ReadFrameAsync(respCts.Token);
-                    if (pong == null || pong.Header.MsgType != MessageType.Pong || !pong.Payload.AsSpan().SequenceEqual(nonce))
-                        break;
+                    if (bleLock != null && !bleLock.Wait(0))
+                        continue; // Skip keepalive tick while BLE file transfer holds control stream
+                    try
+                    {
+                        byte[] nonce = RandomNumberGenerator.GetBytes(8);
+                        await ctrl.WriteFrameAsync(MakeFrame(MessageType.Ping, XspConstants.FlagAckRequested, peerId, nonce), token);
+                        using var respCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                        respCts.CancelAfter(TimeSpan.FromSeconds(8));
+                        var pong = await ctrl.ReadFrameAsync(respCts.Token);
+                        if (pong == null || pong.Header.MsgType != MessageType.Pong || !pong.Payload.AsSpan().SequenceEqual(nonce))
+                            break;
+                    }
+                    finally
+                    {
+                        bleLock?.Release();
+                    }
                 }
             }
         }
@@ -306,6 +406,7 @@ public sealed class XspTransferEngine : IAsyncDisposable
             ReferenceEquals(_activeConnCts, keepaliveCts))
         {
             _connectedPeer = null;
+            _activeBleControl = null;
             _activeConnCts = null;
             OnPeerDisconnected?.Invoke(peerIdHex, "Connection lost");
         }
@@ -353,12 +454,49 @@ public sealed class XspTransferEngine : IAsyncDisposable
     {
         try
         {
-            await using var session = await XspTransport.ConnectBestAsync(
-                peer.Address, peer.QuicPort, peer.TcpPort, preferQuic, ct);
-            await using var ctrl = await session.OpenStreamAsync(ct);
+            var bleActive = _activeBleControl;
+            if (bleActive.HasValue && bleActive.Value.PeerIdHex.Equals(peer.DeviceIdHex, StringComparison.OrdinalIgnoreCase))
+            {
+                await bleActive.Value.Lock.WaitAsync(ct);
+                try
+                {
+                    return await SendOverControlStreamAsync(
+                        null, bleActive.Value.Ctrl, peer, transferId, tidHex, manifest,
+                        Math.Min(preferredChunkSize, 65536u), 1, ct);
+                }
+                finally
+                {
+                    bleActive.Value.Lock.Release();
+                }
+            }
 
+            await using var session = await ConnectTransportSessionAsync(peer, preferQuic, ct);
+            await using var ctrl = await session.OpenStreamAsync(ct);
             await PerformClientHandshakeAsync(ctrl, peer.DeviceId, ct);
 
+            uint chunkSz = session.BleAddress != null ? Math.Min(preferredChunkSize, 65536u) : preferredChunkSize;
+            return await SendOverControlStreamAsync(
+                session, ctrl, peer, transferId, tidHex, manifest, chunkSz, maxStreams, ct);
+        }
+        catch (Exception ex)
+        {
+            return new RecipientTransferOutcome(peer.DeviceIdHex, false, false, ex.Message);
+        }
+    }
+
+    private async Task<RecipientTransferOutcome> SendOverControlStreamAsync(
+        IXspSession? session,
+        IXspStream ctrl,
+        DiscoveredPeer peer,
+        byte[] transferId,
+        string tidHex,
+        List<(string DiskPath, FileOfferEntry Meta)> manifest,
+        uint preferredChunkSize,
+        int maxStreams,
+        CancellationToken ct)
+    {
+        try
+        {
             ulong totalBytes = manifest.Aggregate(0UL, (acc, x) => acc + x.Meta.SizeBytes);
             var offer = new TransferOfferPayload(
                 transferId,
@@ -392,7 +530,7 @@ public sealed class XspTransferEngine : IAsyncDisposable
 
             long sentTotal = 0;
             var started = DateTimeOffset.UtcNow;
-            int streamCount = session.SupportsParallelStreams ? Math.Clamp((int)accept.MaxParallelStreams, 1, maxStreams) : 1;
+            int streamCount = session != null && session.SupportsParallelStreams ? Math.Clamp((int)accept.MaxParallelStreams, 1, maxStreams) : 1;
 
             foreach (var (diskPath, meta) in manifest)
             {
@@ -467,7 +605,7 @@ public sealed class XspTransferEngine : IAsyncDisposable
                     }
                 }
 
-                if (streamCount > 1 && pendingChunks.Count > 1)
+                if (streamCount > 1 && pendingChunks.Count > 1 && session != null)
                 {
                     var workers = new List<Task>(streamCount);
                     for (int s = 0; s < streamCount; s++)
@@ -573,6 +711,12 @@ public sealed class XspTransferEngine : IAsyncDisposable
 
             XspFrame? offerFrame = null;
             bool wasConnectedPing = false;
+            bool isBlePersistent = !string.IsNullOrEmpty(session.BleAddress);
+            bool pinVerified = !RequirePinForIncoming || _pinVerifiedPeersHex.ContainsKey(peerIdHex);
+
+            while (!ct.IsCancellationRequested)
+            {
+            offerFrame = null;
             while (!ct.IsCancellationRequested)
             {
                 var nextFrame = await ctrl.ReadFrameAsync(ct);
@@ -585,22 +729,56 @@ public sealed class XspTransferEngine : IAsyncDisposable
                 replay.ValidateAndRecord(nextFrame.Header.MessageId, nextFrame.Header.TimestampMs,
                     (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
 
+                if (nextFrame.Header.MsgType == MessageType.PairRequest)
+                {
+                    var req = XspCodec.DecodePairRequest(nextFrame.Payload);
+                    bool validSig = PinPairing.VerifyPairRequestSignature(
+                        peerHello.Ed25519Pubkey32, req.PairingId, req.SasCommitmentSha256, req.InitiatorNonce, req.Signature);
+                    byte[] expectedCommit = PinPairing.ComputePinCommitment(shared, peerHello.Nonce32, respNonce, _pairingPin);
+                    bool matched = validSig && CryptographicOperations.FixedTimeEquals(expectedCommit, req.SasCommitmentSha256);
+
+                    await ctrl.WriteFrameAsync(MakeFrame(MessageType.PairComplete, 0, peerId,
+                        XspCodec.EncodePairComplete(new PairCompletePayload(req.PairingId, matched ? (byte)0 : (byte)1, matched))), ct);
+                    if (!matched)
+                    {
+                        await Task.Delay(60, ct);
+                        return;
+                    }
+                    pinVerified = true;
+                    _pinVerifiedPeersHex[peerIdHex] = 1;
+                    TrustedDeviceIdsHex.Add(peerIdHex);
+                    continue;
+                }
+
                 if (nextFrame.Header.MsgType == MessageType.Ping)
                 {
+                    if (!pinVerified)
+                    {
+                        await ctrl.WriteFrameAsync(MakeFrame(MessageType.Error, 0, peerId,
+                            XspCodec.EncodeError(new ErrorPayload(1007, true, "4-digit PIN pairing required"))), ct);
+                        return;
+                    }
                     await ctrl.WriteFrameAsync(MakeFrame(MessageType.Pong, 0, peerId, nextFrame.Payload), ct);
                     if (!wasConnectedPing && !peerId.AsSpan().SequenceEqual(Identity.DeviceId))
                     {
                         wasConnectedPing = true;
-                        var remoteIp = session.RemoteEndPoint?.Address ?? System.Net.IPAddress.Loopback;
+                        var remoteIp = session.RemoteEndPoint?.Address ?? System.Net.IPAddress.None;
                         DiscoveredPeer? peerObj = null;
                         if (_discovery != null)
                         {
                             if (!_discovery.TryGetPeer(peerIdHex, out peerObj) || peerObj == null)
                             {
+                                string label = session.BleAddress != null
+                                    ? $"BLE Peer ({session.BleAddress[..Math.Min(8, session.BleAddress.Length)]})"
+                                    : $"Peer ({remoteIp})";
                                 peerObj = new DiscoveredPeer(
-                                    peerId, peerIdHex, $"Peer ({remoteIp})", "XShare Device", OsType.Unknown,
+                                    peerId, peerIdHex, label, "XShare Device", OsType.Unknown,
                                     remoteIp, 48555, 48556, 8, XspConstants.DefaultChunkSize,
-                                    DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), TrustedDeviceIdsHex.Contains(peerIdHex), true);
+                                    DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), true, true, session.BleAddress);
+                            }
+                            else if (session.BleAddress != null && string.IsNullOrEmpty(peerObj.BleAddress))
+                            {
+                                peerObj = peerObj with { BleAddress = session.BleAddress };
                             }
                             _discovery.PromoteVerifiedPeer(peerObj);
                             if (_discovery.TryGetPeer(peerIdHex, out var latest) && latest != null)
@@ -611,7 +789,7 @@ public sealed class XspTransferEngine : IAsyncDisposable
                             peerObj = new DiscoveredPeer(
                                 peerId, peerIdHex, $"Peer ({remoteIp})", "XShare Device", OsType.Unknown,
                                 remoteIp, 48555, 48556, 8, XspConstants.DefaultChunkSize,
-                                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), TrustedDeviceIdsHex.Contains(peerIdHex), true);
+                                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), true, true, session.BleAddress);
                         }
                         if (_connectedPeer == null)
                             _connectedPeer = new ConnectedPeerSession(peerObj, sasCode, session.TransportLabel);
@@ -621,6 +799,13 @@ public sealed class XspTransferEngine : IAsyncDisposable
                 }
                 if (nextFrame.Header.MsgType == MessageType.TransferOffer)
                 {
+                    if (!pinVerified)
+                    {
+                        var badOffer = XspCodec.DecodeTransferOffer(nextFrame.Payload);
+                        await ctrl.WriteFrameAsync(MakeFrame(MessageType.TransferReject, 0, peerId,
+                            XspCodec.EncodeTransferReject(new TransferRejectPayload(badOffer.TransferId, 1007, "4-digit PIN pairing required"))), ct);
+                        return;
+                    }
                     offerFrame = nextFrame;
                     break;
                 }
@@ -820,10 +1005,12 @@ public sealed class XspTransferEngine : IAsyncDisposable
 
             await dataCts.CancelAsync();
             if (parallelAcceptTask != null) try { await parallelAcceptTask; } catch { }
+            if (!isBlePersistent) break;
+            }
         }
     }
 
-    private async Task<(byte[] ActualPeerId, string SasCode)> PerformClientHandshakeAsync(
+    private async Task<(byte[] ActualPeerId, string SasCode, byte[] SharedSecret, byte[] ClientNonce, byte[] ServerNonce)> PerformClientHandshakeAsync(
         IXspStream ctrl,
         byte[] peerId,
         CancellationToken ct)
@@ -841,7 +1028,7 @@ public sealed class XspTransferEngine : IAsyncDisposable
             throw new InvalidOperationException("Cannot connect to your own device.");
         byte[] shared = X25519.ComputeSharedSecret(ecPriv, ackHello.X25519Ephemeral32);
         string sas = SasPairing.DeriveSasCode(shared, clientNonce, ackHello.Nonce32, Identity.DeviceId, ack.Header.SenderDeviceId);
-        return (ack.Header.SenderDeviceId, sas);
+        return (ack.Header.SenderDeviceId, sas, shared, clientNonce, ackHello.Nonce32);
     }
 
     private HelloPayload BuildSignedHello(ushort selectedVersion, byte[] nonce32, byte[] x25519Pub32)

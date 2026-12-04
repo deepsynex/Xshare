@@ -34,6 +34,35 @@ object XShareNative {
     external fun nativeConnectPeer(handle: Long, peerIdHex: String): Boolean
 
     @JvmStatic
+    external fun nativeConnectPeerWithPin(handle: Long, peerIdHex: String, pin4Digit: String): Boolean
+
+    @JvmStatic
+    external fun nativeGetPairPin(handle: Long): String
+
+    @JvmStatic
+    external fun nativeRegeneratePairPin(handle: Long): String
+
+    @JvmStatic
+    external fun nativeInjectBlePeer(
+        handle: Long,
+        deviceIdHex: String,
+        deviceName: String,
+        osType: Int,
+        bleAddress: String,
+        wifiIpPort: String,
+        signalQuality: Int
+    )
+
+    @JvmStatic
+    external fun nativeOnBleServerConnected(handle: Long, bleAddress: String)
+
+    @JvmStatic
+    external fun nativeOnBleDataReceived(handle: Long, bleAddress: String, asServer: Boolean, data: ByteArray)
+
+    @JvmStatic
+    external fun nativeOnBleDisconnected(handle: Long, bleAddress: String, asServer: Boolean)
+
+    @JvmStatic
     external fun nativeDisconnectPeer(handle: Long)
 
     @JvmStatic

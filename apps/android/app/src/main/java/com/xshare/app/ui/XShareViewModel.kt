@@ -73,6 +73,7 @@ data class HistoryItemUiModel(
 
 data class XShareUiState(
     val myDeviceIdHex: String = "",
+    val pairingPin: String = "----",
     val deviceName: String = Build.MODEL ?: "Android Device",
     val localIp: String = "Checking Wi-Fi...",
     val discoveryActive: Boolean = false,
@@ -144,29 +145,58 @@ class XShareViewModel(app: Application) : AndroidViewModel(app), XShareEventList
                 _state.update { it.copy(statusBanner = "Wi-Fi Direct Group ready ($ssid @ $goIp)") }
             }
         )
-        bleManager = BleDiscoveryManager(ctx) { beacon ->
-            val myPrefix = _state.value.myDeviceIdHex.take(16)
-            val beaconIp = beacon.ipv4
-            if (nativeHandle != 0L &&
-                beaconIp != null &&
-                beacon.port > 0 &&
-                !beacon.deviceIdPrefixHex.equals(myPrefix, ignoreCase = true) &&
-                beaconIp !in wifiManager.getAllLocalIpStrings()
-            ) {
-                val fullHex = beacon.deviceIdPrefixHex.padEnd(32, '0')
-                XShareNative.nativeInjectPeer(
-                    nativeHandle,
-                    fullHex,
-                    "Nearby (${beacon.deviceIdPrefixHex.take(6)})",
-                    "$beaconIp:${beacon.port}",
-                    true
-                )
+        bleManager = BleDiscoveryManager(
+            ctx,
+            onPeerBeacon = { beacon ->
+                val myPrefix = _state.value.myDeviceIdHex.take(16)
+                val beaconIp = beacon.ipv4
+                if (nativeHandle != 0L &&
+                    !beacon.deviceIdPrefixHex.equals(myPrefix, ignoreCase = true) &&
+                    (beaconIp == null || beaconIp !in wifiManager.getAllLocalIpStrings())
+                ) {
+                    val fullHex = beacon.deviceIdPrefixHex.padEnd(32, '0')
+                    val displayName = beacon.localName?.takeIf { it.isNotBlank() }
+                        ?: if (beaconIp != null) "Nearby (${beacon.deviceIdPrefixHex.take(6)})" else "Offline BLE (${beacon.deviceIdPrefixHex.take(6)})"
+                    val wifiPort = if (beaconIp != null && beacon.port > 0) "$beaconIp:${beacon.port}" else ""
+                    val signal = (100 + beacon.rssi).coerceIn(15, 100)
+                    XShareNative.nativeInjectBlePeer(
+                        nativeHandle,
+                        fullHex,
+                        displayName,
+                        beacon.osType,
+                        beacon.address,
+                        wifiPort,
+                        signal
+                    )
+                }
+            },
+            onGattServerConnected = { addr ->
+                if (nativeHandle != 0L) {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        XShareNative.nativeOnBleServerConnected(nativeHandle, addr)
+                    }
+                }
+            },
+            onGattDataReceived = { addr, asServer, data ->
+                if (nativeHandle != 0L) {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        XShareNative.nativeOnBleDataReceived(nativeHandle, addr, asServer, data)
+                    }
+                }
+            },
+            onGattDisconnected = { addr, asServer ->
+                if (nativeHandle != 0L) {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        XShareNative.nativeOnBleDisconnected(nativeHandle, addr, asServer)
+                    }
+                }
             }
-        }
+        )
 
         val wifiCaps = wifiManager.detectCapabilities()
         val localIpv4 = wifiManager.getLocalIpv4()
         val devIdHex = if (started) XShareNative.nativeGetDeviceIdHex(nativeHandle) else ""
+        val pin = if (started) XShareNative.nativeGetPairPin(nativeHandle) else "----"
         if (started) {
             XShareNative.nativeSetLocalIps(nativeHandle, JSONArray(wifiManager.getAllLocalIpStrings().toList()).toString())
         }
@@ -175,18 +205,20 @@ class XShareViewModel(app: Application) : AndroidViewModel(app), XShareEventList
         _state.update {
             it.copy(
                 myDeviceIdHex = devIdHex,
-                localIp = localIpv4?.hostAddress ?: "No Wi-Fi IPv4",
+                pairingPin = pin,
+                localIp = localIpv4?.hostAddress ?: "Offline (BLE P2P Only)",
                 discoveryActive = started,
                 wifiDirectAvailable = wifiCaps.wifiDirectSupported,
                 wifiAwareAvailable = wifiCaps.wifiAwareSupported,
                 bleAvailable = bleManager.isSupported(),
-                statusBanner = if (started) "Step 1: Choose & connect to a nearby device" else "Native engine failed to start"
+                statusBanner = if (started) "Pair PIN: $pin • Step 1: Connect a nearby device" else "Native engine failed to start"
             )
         }
         if (started) {
             wifiManager.startNsd(_state.value.deviceName, 48556, devIdHex.take(16))
+            runCatching { wifiManager.startWifiDirectPeerDiscovery { _ -> } }
             runCatching {
-                bleManager.startAdvertising(devIdBytes, 48555, localIpv4)
+                bleManager.startAdvertising(devIdBytes, 48555, localIpv4, _state.value.deviceName)
                 bleManager.startScanning()
             }
         }
@@ -202,20 +234,33 @@ class XShareViewModel(app: Application) : AndroidViewModel(app), XShareEventList
         wifiManager.stop()
         bleManager.stop()
         wifiManager.startNsd(_state.value.deviceName, 48556, devIdHex.take(16))
+        runCatching { wifiManager.startWifiDirectPeerDiscovery { _ -> } }
         runCatching {
-            bleManager.startAdvertising(devIdBytes, 48555, localIpv4)
+            bleManager.startAdvertising(devIdBytes, 48555, localIpv4, _state.value.deviceName)
             bleManager.startScanning()
         }
         _state.update {
             it.copy(
                 myDeviceIdHex = devIdHex,
-                localIp = localIpv4?.hostAddress ?: "No Wi-Fi IPv4",
-                statusBanner = "Scanning Wi-Fi & BLE for nearby devices..."
+                bleAvailable = bleManager.isSupported(),
+                localIp = localIpv4?.hostAddress ?: "Offline (BLE P2P Only)",
+                statusBanner = "Scanning Wi-Fi & Bluetooth BLE (PIN: ${it.pairingPin})..."
             )
         }
     }
 
-    fun addManualPeerAndConnect(ipPortRaw: String) {
+    fun regeneratePairPin() {
+        if (nativeHandle == 0L) return
+        val nextPin = XShareNative.nativeRegeneratePairPin(nativeHandle)
+        _state.update {
+            it.copy(
+                pairingPin = nextPin,
+                statusBanner = "New 4-digit Pair PIN: $nextPin"
+            )
+        }
+    }
+
+    fun addManualPeerAndConnect(ipPortRaw: String, pin4Digit: String) {
         val trimmed = ipPortRaw.trim()
         if (trimmed.isEmpty() || nativeHandle == 0L) return
         val hasPort = trimmed.contains(":")
@@ -229,23 +274,27 @@ class XShareViewModel(app: Application) : AndroidViewModel(app), XShareEventList
             .digest(endpoint.toByteArray()).copyOf(16)
         val idHex = idBytes.joinToString("") { "%02x".format(it) }
         XShareNative.nativeInjectPeer(nativeHandle, idHex, "Device ($hostOnly)", endpoint, true)
-        connectPeer(idHex)
+        connectPeer(idHex, pin4Digit)
     }
 
-    fun connectPeer(deviceIdHex: String) {
+    fun connectPeer(deviceIdHex: String, pin4Digit: String) {
         if (nativeHandle == 0L) return
         if (deviceIdHex.equals(_state.value.myDeviceIdHex, ignoreCase = true)) {
             _state.update { it.copy(statusBanner = "Cannot connect to your own device.") }
             return
         }
-        _state.update { it.copy(isConnecting = true, statusBanner = "Connecting & verifying XSP v1.0...") }
+        if (pin4Digit.length != 4 || !pin4Digit.all { it.isDigit() }) {
+            _state.update { it.copy(statusBanner = "Enter the 4-digit Pairing PIN shown on the other device.") }
+            return
+        }
+        _state.update { it.copy(isConnecting = true, statusBanner = "Verifying 4-digit PIN handshake...") }
         viewModelScope.launch(Dispatchers.IO) {
-            val ok = XShareNative.nativeConnectPeer(nativeHandle, deviceIdHex)
+            val ok = XShareNative.nativeConnectPeerWithPin(nativeHandle, deviceIdHex, pin4Digit)
             if (!ok) {
                 _state.update {
                     it.copy(
                         isConnecting = false,
-                        statusBanner = "Connection failed — verify the target XShare app is open on the same Wi-Fi."
+                        statusBanner = "PIN mismatch or connection failed — verify the 4-digit PIN on the other device."
                     )
                 }
             }
@@ -344,22 +393,42 @@ class XShareViewModel(app: Application) : AndroidViewModel(app), XShareEventList
             else -> p.optInt("os_type", 0)
         }
         val eps = p.optJSONArray("endpoints")
-        val firstAddr = if (eps != null && eps.length() > 0) eps.getJSONObject(0).optString("addr", "") else ""
+        var firstAddr = ""
+        var bleAddr = ""
+        if (eps != null) {
+            for (i in 0 until eps.length()) {
+                val ep = eps.getJSONObject(i)
+                val a = ep.optString("addr", "")
+                if (a.isNotEmpty() && a != "null" && firstAddr.isEmpty()) firstAddr = a
+                val b = ep.optString("ble_identifier", "")
+                if (b.isNotEmpty() && b != "null" && bleAddr.isEmpty()) bleAddr = b
+            }
+        }
         val hostOnly = firstAddr.substringBefore(":")
         if (hostOnly.isNotEmpty() && hostOnly in wifiManager.getAllLocalIpStrings()) {
-            // Keep own IP out of discovery unless non-default test port
             val port = firstAddr.substringAfter(":", "0").toIntOrNull() ?: 0
             if (port == 48555 || port == 48556 || port == 0) return null
         }
 
         val hasPubkey = !p.isNull("ed25519_pubkey")
+        val endpointDisplay = when {
+            firstAddr.isNotEmpty() -> firstAddr
+            bleAddr.isNotEmpty() -> "BLE ${bleAddr.take(8)}"
+            else -> ""
+        }
+        val tLabel = when {
+            firstAddr.isNotEmpty() && hasPubkey -> "Verified XSP • Wi-Fi"
+            firstAddr.isNotEmpty() -> "Wi-Fi + BLE"
+            bleAddr.isNotEmpty() -> "Bluetooth BLE (Offline P2P)"
+            else -> "Nearby"
+        }
         return PeerUiModel(
             deviceIdHex = idHex,
             name = p.optString("device_name", "Unknown Device"),
             model = p.optString("device_model", ""),
             osType = osInt,
-            endpointSummary = firstAddr,
-            transportLabel = if (hasPubkey) "Verified XSP • Wi-Fi" else "Nearby Wi-Fi / BLE",
+            endpointSummary = endpointDisplay,
+            transportLabel = tLabel,
             signalQuality = 95,
             trusted = p.optBoolean("trusted", false),
             isVerified = hasPubkey
@@ -494,6 +563,32 @@ class XShareViewModel(app: Application) : AndroidViewModel(app), XShareEventList
                         cur.activeTransfers + (key to existing.copy(speedBps = 0L, state = "Failed: $err"))
                     } else cur.activeTransfers
                     cur.copy(activeTransfers = updatedActive, statusBanner = "Transfer error: $err")
+                }
+            }
+            "PairingPinChanged" -> {
+                val nextPin = root.optString("pin", "----")
+                _state.update { it.copy(pairingPin = nextPin) }
+            }
+            "BleConnectClient" -> {
+                val bleAddr = root.optString("ble_address")
+                if (bleAddr.isNotEmpty()) {
+                    bleManager.connectClient(bleAddr)
+                }
+            }
+            "BleSendData" -> {
+                val bleAddr = root.optString("ble_address")
+                val asServer = root.optBoolean("as_server", false)
+                val hex = root.optString("hex_data")
+                if (bleAddr.isNotEmpty() && hex.isNotEmpty()) {
+                    val bytes = hex.chunked(2).mapNotNull { it.toIntOrNull(16)?.toByte() }.toByteArray()
+                    bleManager.sendGattData(bleAddr, asServer, bytes)
+                }
+            }
+            "BleCloseSession" -> {
+                val bleAddr = root.optString("ble_address")
+                val asServer = root.optBoolean("as_server", false)
+                if (bleAddr.isNotEmpty()) {
+                    bleManager.closeSession(bleAddr, asServer)
                 }
             }
         }

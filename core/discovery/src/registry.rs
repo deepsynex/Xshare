@@ -62,7 +62,9 @@ impl PeerRegistry {
             }
             existing.transport_mask |= incoming.transport_mask;
             for ep in incoming.endpoints {
-                if let Some(slot) = existing.endpoints.iter_mut().find(|e| e.kind == ep.kind && e.addr == ep.addr) {
+                if let Some(slot) = existing.endpoints.iter_mut().find(|e| {
+                    e.kind == ep.kind && e.addr == ep.addr && e.ble_identifier == ep.ble_identifier
+                }) {
                     slot.signal_quality = ep.signal_quality;
                 } else {
                     existing.endpoints.push(ep);
@@ -129,5 +131,11 @@ impl PeerRegistry {
             self.peers.remove(id);
         }
         to_remove
+    }
+
+    pub fn find_by_ble_identifier(&self, ble_id: &str) -> Option<&DiscoveredPeer> {
+        self.peers
+            .values()
+            .find(|p| p.endpoints.iter().any(|ep| ep.ble_identifier.as_deref() == Some(ble_id)))
     }
 }

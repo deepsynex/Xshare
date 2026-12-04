@@ -132,6 +132,7 @@ await RunTestAsync("4. End-to-End Loopback QUIC Multi-Stream Folder & File Trans
     await File.WriteAllTextAsync(smallFile, "Hello XShare from Android->Windows QUIC!");
 
     await using var rx = new XspTransferEngine(DeviceIdentity.LoadOrCreate(Path.Combine(work, "rx_id")), "Windows-Rx", rxDir);
+    rx.RequirePinForIncoming = false;
     rx.OnIncomingOfferApproval = _ => Task.FromResult(true);
     await rx.StartAsync(discoveryPort: 0, quicPort: 0, tcpPort: 0);
 
@@ -162,6 +163,7 @@ await RunTestAsync("5. End-to-End Loopback TCP + TLS 1.3 Fallback Transfer", asy
     await File.WriteAllBytesAsync(srcFile, payload);
 
     await using var rx = new XspTransferEngine(DeviceIdentity.LoadOrCreate(Path.Combine(work, "rx_id")), "Rx", Path.Combine(work, "rx"));
+    rx.RequirePinForIncoming = false;
     rx.OnIncomingOfferApproval = _ => Task.FromResult(true);
     await rx.StartAsync(0, 0, 0);
 
@@ -210,6 +212,7 @@ await RunTestAsync("6. Interrupted Transfer Resume Skips Confirmed Chunks & Veri
     await File.WriteAllTextAsync(statePath, JsonSerializer.Serialize(journal));
 
     await using var rx = new XspTransferEngine(DeviceIdentity.LoadOrCreate(Path.Combine(work, "rx_id")), "Rx", rxDir);
+    rx.RequirePinForIncoming = false;
     rx.OnIncomingOfferApproval = _ => Task.FromResult(true);
     int chunksWrittenOnResume = 0;
     rx.OnProgress += _ => Interlocked.Increment(ref chunksWrittenOnResume);
@@ -238,14 +241,17 @@ await RunTestAsync("7. Multi-Device Simultaneous Transfer with Isolated Recipien
     await File.WriteAllBytesAsync(srcFile, data);
 
     await using var rx1 = new XspTransferEngine(DeviceIdentity.LoadOrCreate(Path.Combine(work, "r1")), "Rx1", Path.Combine(work, "out1"));
+    rx1.RequirePinForIncoming = false;
     rx1.OnIncomingOfferApproval = _ => Task.FromResult(true);
     await rx1.StartAsync(0, 0, 0);
 
     await using var rx2 = new XspTransferEngine(DeviceIdentity.LoadOrCreate(Path.Combine(work, "r2")), "Rx2-Decline", Path.Combine(work, "out2"));
+    rx2.RequirePinForIncoming = false;
     rx2.OnIncomingOfferApproval = _ => Task.FromResult(false); // Explicitly rejects!
     await rx2.StartAsync(0, 0, 0);
 
     await using var rx3 = new XspTransferEngine(DeviceIdentity.LoadOrCreate(Path.Combine(work, "r3")), "Rx3", Path.Combine(work, "out3"));
+    rx3.RequirePinForIncoming = false;
     rx3.OnIncomingOfferApproval = _ => Task.FromResult(true);
     await rx3.StartAsync(0, 0, 0);
 
@@ -317,7 +323,7 @@ await RunTestAsync("9. RFC 7748 X25519 Key Exchange & Static Single Peer Connect
     var synthPeerB = new DiscoveredPeer(synthIdB, Convert.ToHexStringLower(synthIdB), "PeerB", "PC", OsType.Windows,
         IPAddress.Loopback, peerB.QuicPort, peerB.TcpPort, 4, 128 * 1024, 0, false);
 
-    var connB = await clientA.ConnectToPeerAsync(synthPeerB);
+    var connB = await clientA.ConnectToPeerAsync(synthPeerB, peerB.PairingPin);
     string rxSas = await rxPeerEvent.Task.WaitAsync(TimeSpan.FromSeconds(5));
     Assert(connB.Peer.DeviceIdHex == peerB.Identity.DeviceIdHex, "Should upgrade synthetic ID to verified cryptographic PeerB ID");
     Assert(connB.SasCode == rxSas && connB.SasCode.Length == 6, $"SAS mismatch client={connB.SasCode} server={rxSas}");
@@ -326,7 +332,7 @@ await RunTestAsync("9. RFC 7748 X25519 Key Exchange & Static Single Peer Connect
     // Connecting to PeerC replaces the static single connection to PeerB.
     var peerCPeer = new DiscoveredPeer(peerC.Identity.DeviceId, peerC.Identity.DeviceIdHex, "PeerC", "PC", OsType.Windows,
         IPAddress.Loopback, peerC.QuicPort, peerC.TcpPort, 4, 128 * 1024, 0, false);
-    var connC = await clientA.ConnectToPeerAsync(peerCPeer);
+    var connC = await clientA.ConnectToPeerAsync(peerCPeer, peerC.PairingPin);
     Assert(clientA.ConnectedPeer?.Peer.DeviceIdHex == peerC.Identity.DeviceIdHex, "Single connection should switch cleanly to PeerC");
     Assert(connC.Peer.DeviceIdHex != peerB.Identity.DeviceIdHex, "Old peer remained active");
 
@@ -368,5 +374,95 @@ await RunTestAsync("10. Self-Device Filtering in Discovery (Exact ID, BLE Prefix
     Directory.Delete(work, true);
 });
 
+await RunTestAsync("11. Mandatory 4-Digit PIN Handshake (Wrong PIN Rejected, Correct PIN Succeeds)", async () =>
+{
+    string work = Path.Combine(Path.GetTempPath(), $"xshare_pin_{Guid.NewGuid():N}");
+    Directory.CreateDirectory(work);
+    await using var rx = new XspTransferEngine(DeviceIdentity.LoadOrCreate(Path.Combine(work, "rx")), "PinReceiver", Path.Combine(work, "dl_rx"));
+    await rx.StartAsync(0, 0, 0);
+    await using var tx = new XspTransferEngine(DeviceIdentity.LoadOrCreate(Path.Combine(work, "tx")), "PinSender", Path.Combine(work, "dl_tx"));
+    await tx.StartAsync(0, 0, 0);
+
+    Assert(PinPairing.IsValidPin4Digit(rx.PairingPin), $"Expected 4-digit PIN, got '{rx.PairingPin}'");
+    string wrongPin = rx.PairingPin == "0000" ? "1111" : "0000";
+    var peer = new DiscoveredPeer(rx.Identity.DeviceId, rx.Identity.DeviceIdHex, "PinReceiver", "PC", OsType.Windows,
+        IPAddress.Loopback, rx.QuicPort, rx.TcpPort, 4, 128 * 1024, 0, false);
+
+    bool rejected = false;
+    try
+    {
+        await tx.ConnectToPeerAsync(peer, wrongPin);
+    }
+    catch (UnauthorizedAccessException)
+    {
+        rejected = true;
+    }
+    Assert(rejected, "Wrong 4-digit PIN MUST fail with UnauthorizedAccessException");
+
+    var conn = await tx.ConnectToPeerAsync(peer, rx.PairingPin);
+    Assert(conn.Peer.DeviceIdHex == rx.Identity.DeviceIdHex, "Valid 4-digit PIN must connect");
+    await tx.DisconnectPeerAsync();
+    Directory.Delete(work, true);
+});
+
+await RunTestAsync("12. Offline Peer Discovery (No Wi-Fi) & BLE GATT End-to-End File Transfer", async () =>
+{
+    string work = Path.Combine(Path.GetTempPath(), $"xshare_ble_{Guid.NewGuid():N}");
+    string rxDir = Path.Combine(work, "dl_rx");
+    Directory.CreateDirectory(work);
+    byte[] data = new byte[140_000];
+    RandomNumberGenerator.Fill(data);
+    string srcFile = Path.Combine(work, "offline_p2p.bin");
+    await File.WriteAllBytesAsync(srcFile, data);
+
+    await using var rx = new XspTransferEngine(DeviceIdentity.LoadOrCreate(Path.Combine(work, "rx")), "OfflinePhone", rxDir);
+    rx.OnIncomingOfferApproval = _ => Task.FromResult(true);
+    await rx.StartAsync(0, 0, 0);
+
+    await using var tx = new XspTransferEngine(DeviceIdentity.LoadOrCreate(Path.Combine(work, "tx")), "OfflinePC", Path.Combine(work, "dl_tx"));
+    await tx.StartAsync(0, 0, 0);
+
+    // Wire in-memory DuplexPipeStream simulating WinRT/Android/iOS BLE GATT RX/TX without Wi-Fi IP.
+    tx.BleBridge = new TestBleBridge(rx);
+
+    // Offline BLE peers have IPAddress.None (no Wi-Fi) yet must appear for both Android and iOS!
+    byte[] syntheticId = SHA256.HashData("ble-offline-phone"u8)[..16];
+    var offlinePeer = new DiscoveredPeer(
+        syntheticId, Convert.ToHexStringLower(syntheticId), "OfflinePhone", "Bluetooth BLE (Offline P2P)",
+        OsType.Android, IPAddress.None, 48555, 0, 8, XspConstants.DefaultChunkSize, 10, false,
+        IsVerified: false, BleAddress: "AA:BB:CC:DD:EE:01");
+    tx.Discovery.InjectDirectPeer(offlinePeer);
+    Assert(tx.Discovery.SnapshotPeers().Count == 1, "Offline BLE peer (no Wi-Fi IP) must remain visible in discovery");
+
+    string wrongPin = rx.PairingPin == "0000" ? "9999" : "0000";
+    bool badRejected = false;
+    try { await tx.ConnectToPeerAsync(offlinePeer, wrongPin); } catch (UnauthorizedAccessException) { badRejected = true; }
+    Assert(badRejected, "Offline BLE P2P connection must reject wrong 4-digit PIN");
+
+    var conn = await tx.ConnectToPeerAsync(offlinePeer, rx.PairingPin);
+    Assert(conn.TransportLabel.Contains("BLE", StringComparison.OrdinalIgnoreCase), $"Expected BLE transport, got {conn.TransportLabel}");
+    Assert(conn.Peer.DeviceIdHex == rx.Identity.DeviceIdHex, "BLE handshake must upgrade synthetic ID to verified peer ID");
+
+    var outcomes = await tx.SendToPeersAsync([conn.Peer], [srcFile]);
+    Assert(outcomes.Count == 1 && outcomes[0].Success && outcomes[0].VerifiedSha256,
+        $"Offline BLE transfer failed: {outcomes[0].ErrorMessage}");
+
+    byte[] got = await File.ReadAllBytesAsync(Path.Combine(rxDir, "offline_p2p.bin"));
+    Assert(SHA256.HashData(got).SequenceEqual(SHA256.HashData(data)), "Offline BLE received file SHA-256 mismatch");
+    await tx.DisconnectPeerAsync();
+    Directory.Delete(work, true);
+});
+
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;
+
+sealed class TestBleBridge(XspTransferEngine target) : IBleGattTransportBridge
+{
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public Task<IXspSession> ConnectClientAsync(string bleAddress, CancellationToken ct = default)
+    {
+        var (clientStream, serverStream) = DuplexPipeStream.CreatePair();
+        _ = target.AcceptIncomingExternalSessionAsync(new BleGattXspSession(serverStream, bleAddress));
+        return Task.FromResult<IXspSession>(new BleGattXspSession(clientStream, bleAddress));
+    }
+}
