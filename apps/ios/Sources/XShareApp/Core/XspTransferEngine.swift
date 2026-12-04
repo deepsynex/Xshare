@@ -142,22 +142,57 @@ public final class XspTransferEngine: ObservableObject {
         }
     }
 
+    private final class PinAuthStore: @unchecked Sendable {
+        private let lock = NSLock()
+        private var currentPin: String
+        private var verifiedPeers: Set<String> = []
+
+        init(initialPin: String) {
+            self.currentPin = initialPin
+        }
+
+        func regenerate() -> String {
+            let next = XspPinPairing.generatePin4Digit()
+            lock.lock()
+            currentPin = next
+            verifiedPeers.removeAll()
+            lock.unlock()
+            return next
+        }
+
+        func getPin() -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            return currentPin
+        }
+
+        func markVerified(_ hex: String) {
+            lock.lock()
+            verifiedPeers.insert(hex.lowercased())
+            lock.unlock()
+        }
+
+        func isVerified(_ hex: String) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return verifiedPeers.contains(hex.lowercased())
+        }
+    }
+
     private let tlsIdentity: sec_identity_t?
     private var quicListener: NWListener?
     private var tcpListener: NWListener?
     private var activeConnTask: Task<Void, Never>?
     private var activeConnection: XspTransportLink?
     private var activeBleState: (peerIdHex: String, channel: BleGattByteChannel, gate: BleTransferGate)?
-    private let pinLock = NSLock()
-    private var currentPinValue: String
-    private var pinVerifiedPeersHex: Set<String> = []
+    private let pinStore: PinAuthStore
     private var pendingContinuation: CheckedContinuation<Bool, Never>?
     private var pausedTransfers: Set<String> = []
     private var cancelledTransfers: Set<String> = []
 
     public init() {
         let initialPin = XspPinPairing.generatePin4Digit()
-        self.currentPinValue = initialPin
+        self.pinStore = PinAuthStore(initialPin: initialPin)
         self.pairingPin = initialPin
         self.identity = XspDeviceIdentity.loadOrCreate()
         self.tlsIdentity = TlsIdentityBuilder.loadOrCreateSecIdentity()
@@ -181,31 +216,21 @@ public final class XspTransferEngine: ObservableObject {
     }
 
     public func regeneratePairingPin() {
-        let next = XspPinPairing.generatePin4Digit()
-        pinLock.lock()
-        currentPinValue = next
-        pinVerifiedPeersHex.removeAll()
-        pinLock.unlock()
+        let next = pinStore.regenerate()
         pairingPin = next
         statusBanner = "New 4-digit Pair PIN: \(next)"
     }
 
     nonisolated private func getCurrentPin() -> String {
-        pinLock.lock()
-        defer { pinLock.unlock() }
-        return currentPinValue
+        pinStore.getPin()
     }
 
     nonisolated private func markPinVerified(_ peerIdHex: String) {
-        pinLock.lock()
-        pinVerifiedPeersHex.insert(peerIdHex.lowercased())
-        pinLock.unlock()
+        pinStore.markVerified(peerIdHex)
     }
 
     nonisolated private func isPinVerified(_ peerIdHex: String) -> Bool {
-        pinLock.lock()
-        defer { pinLock.unlock() }
-        return pinVerifiedPeersHex.contains(peerIdHex.lowercased())
+        pinStore.isVerified(peerIdHex)
     }
 
     public func startServices() {
