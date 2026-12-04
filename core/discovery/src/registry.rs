@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use xsp_protocol::OsType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -85,5 +85,49 @@ impl PeerRegistry {
 
     pub fn get(&self, device_id: &[u8; 16]) -> Option<&DiscoveredPeer> {
         self.peers.get(device_id)
+    }
+
+    pub fn remove(&mut self, device_id: &[u8; 16]) -> Option<DiscoveredPeer> {
+        self.peers.remove(device_id)
+    }
+
+    pub fn find_verified_by_endpoint(&self, addr: SocketAddr) -> Option<&DiscoveredPeer> {
+        self.peers.values().find(|p| {
+            p.ed25519_pubkey.is_some() && p.endpoints.iter().any(|ep| ep.addr == Some(addr))
+        })
+    }
+
+    pub fn remove_synthetic_matching_addr(&mut self, addr: SocketAddr, keep_device_id: &[u8; 16]) -> Vec<[u8; 16]> {
+        let to_remove: Vec<[u8; 16]> = self
+            .peers
+            .iter()
+            .filter(|(id, p)| {
+                *id != keep_device_id
+                    && p.ed25519_pubkey.is_none()
+                    && p.endpoints.iter().any(|ep| ep.addr == Some(addr))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &to_remove {
+            self.peers.remove(id);
+        }
+        to_remove
+    }
+
+    pub fn remove_synthetic_matching_ip(&mut self, ip: IpAddr, keep_device_id: &[u8; 16]) -> Vec<[u8; 16]> {
+        let to_remove: Vec<[u8; 16]> = self
+            .peers
+            .iter()
+            .filter(|(id, p)| {
+                *id != keep_device_id
+                    && p.ed25519_pubkey.is_none()
+                    && p.endpoints.iter().any(|ep| ep.addr.map(|a| a.ip()) == Some(ip))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &to_remove {
+            self.peers.remove(id);
+        }
+        to_remove
     }
 }

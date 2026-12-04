@@ -37,6 +37,11 @@ public sealed record RecipientTransferOutcome(
     bool VerifiedSha256,
     string? ErrorMessage);
 
+public sealed record ConnectedPeerSession(
+    DiscoveredPeer Peer,
+    string SasCode,
+    string TransportLabel);
+
 public sealed class ChunkBitmap
 {
     public ulong TotalChunks { get; set; }
@@ -89,8 +94,17 @@ public sealed class ResumeJournalState
 [SupportedOSPlatform("macos")]
 public sealed class XspTransferEngine : IAsyncDisposable
 {
+    private string _deviceName;
     public DeviceIdentity Identity { get; }
-    public string DeviceName { get; set; }
+    public string DeviceName
+    {
+        get => _deviceName;
+        set
+        {
+            _deviceName = value;
+            if (_discovery != null) _discovery.DeviceName = value;
+        }
+    }
     public string DownloadDirectory { get; set; }
     public bool AutoAcceptTrusted { get; set; }
     public HashSet<string> TrustedDeviceIdsHex { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -99,6 +113,9 @@ public sealed class XspTransferEngine : IAsyncDisposable
     private TcpListener? _tcpListener;
     private UdpDiscoveryHost? _discovery;
     private CancellationTokenSource? _cts;
+    private readonly SemaphoreSlim _connectLock = new(1, 1);
+    private CancellationTokenSource? _activeConnCts;
+    private ConnectedPeerSession? _connectedPeer;
     private readonly ConcurrentDictionary<string, bool> _pausedTransfers = new();
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeCts = new();
     private readonly SemaphoreSlim _memoryBudget = new(32, 32); // Caps RAM across recipients (32 chunks max in flight)
@@ -106,6 +123,7 @@ public sealed class XspTransferEngine : IAsyncDisposable
     public ushort QuicPort { get; private set; }
     public ushort TcpPort { get; private set; }
     public UdpDiscoveryHost Discovery => _discovery ?? throw new InvalidOperationException("Engine not started.");
+    public ConnectedPeerSession? ConnectedPeer => _connectedPeer;
 
     /// <summary>
     /// Required user approval callback; defaults to explicit rejection if unset (no silent auto-accept).
@@ -113,11 +131,13 @@ public sealed class XspTransferEngine : IAsyncDisposable
     public Func<IncomingTransferPrompt, Task<bool>>? OnIncomingOfferApproval { get; set; }
     public event Action<TransferProgressSnapshot>? OnProgress;
     public event Action<string, string, bool>? OnTransferCompleted;
+    public event Action<DiscoveredPeer, string, string>? OnPeerConnected;
+    public event Action<string, string>? OnPeerDisconnected;
 
     public XspTransferEngine(DeviceIdentity identity, string deviceName, string downloadDirectory)
     {
         Identity = identity;
-        DeviceName = deviceName;
+        _deviceName = deviceName;
         DownloadDirectory = downloadDirectory;
         Directory.CreateDirectory(downloadDirectory);
     }
@@ -149,6 +169,146 @@ public sealed class XspTransferEngine : IAsyncDisposable
     public void CancelTransfer(string transferIdHex)
     {
         if (_activeCts.TryGetValue(transferIdHex, out var cts)) cts.Cancel();
+    }
+
+    /// <summary>
+    /// Establishes a single static verified XSP v1.0 connection with Ping/Pong keepalive to one peer.
+    /// Connecting to a new peer cleanly replaces any previous connection.
+    /// </summary>
+    public async Task<ConnectedPeerSession> ConnectToPeerAsync(
+        DiscoveredPeer peer,
+        bool preferQuic = true,
+        CancellationToken ct = default)
+    {
+        if (_discovery != null && _discovery.IsSelfPeer(peer.DeviceId, peer.DeviceIdHex, peer.Address, peer.QuicPort, peer.TcpPort))
+            throw new InvalidOperationException("Cannot connect to your own device.");
+
+        await _connectLock.WaitAsync(ct);
+        try
+        {
+            await DisconnectPeerLockedAsync(emitEvent: true);
+
+            var session = await XspTransport.ConnectBestAsync(peer.Address, peer.QuicPort, peer.TcpPort, preferQuic, ct);
+            IXspStream? ctrl = null;
+            try
+            {
+                ctrl = await session.OpenStreamAsync(ct);
+                var (actualId, sasCode) = await PerformClientHandshakeAsync(ctrl, peer.DeviceId, ct);
+
+                byte[] pingPayload = RandomNumberGenerator.GetBytes(8);
+                await ctrl.WriteFrameAsync(MakeFrame(MessageType.Ping, XspConstants.FlagAckRequested, actualId, pingPayload), ct);
+                using var pingCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                pingCts.CancelAfter(TimeSpan.FromSeconds(8));
+                var pong = await ctrl.ReadFrameAsync(pingCts.Token) ?? throw new EndOfStreamException("Connection closed awaiting Pong.");
+                if (pong.Header.MsgType != MessageType.Pong || !pong.Payload.AsSpan().SequenceEqual(pingPayload))
+                    throw new InvalidDataException("Invalid Ping/Pong keepalive handshake.");
+
+                string actualHex = Convert.ToHexStringLower(actualId);
+                var remoteIp = session.RemoteEndPoint?.Address ?? peer.Address;
+                bool trusted = TrustedDeviceIdsHex.Contains(actualHex);
+                var updatedPeer = peer with
+                {
+                    DeviceId = actualId,
+                    DeviceIdHex = actualHex,
+                    Address = remoteIp,
+                    Trusted = trusted,
+                    LastSeenMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    IsVerified = true
+                };
+                _discovery?.PromoteVerifiedPeer(updatedPeer, peer.DeviceIdHex);
+                if (_discovery != null && _discovery.TryGetPeer(actualHex, out var stored) && stored != null)
+                    updatedPeer = stored;
+
+                var connInfo = new ConnectedPeerSession(updatedPeer, sasCode, session.TransportLabel);
+                var keepaliveCts = new CancellationTokenSource();
+                _activeConnCts = keepaliveCts;
+                _connectedPeer = connInfo;
+
+                _ = RunConnectedKeepaliveAsync(session, ctrl, actualId, actualHex, keepaliveCts);
+                OnPeerConnected?.Invoke(updatedPeer, sasCode, session.TransportLabel);
+                return connInfo;
+            }
+            catch
+            {
+                if (ctrl != null) try { await ctrl.DisposeAsync(); } catch { }
+                try { await session.DisposeAsync(); } catch { }
+                throw;
+            }
+        }
+        finally
+        {
+            _connectLock.Release();
+        }
+    }
+
+    public async Task DisconnectPeerAsync()
+    {
+        await _connectLock.WaitAsync();
+        try
+        {
+            await DisconnectPeerLockedAsync(emitEvent: true);
+        }
+        finally
+        {
+            _connectLock.Release();
+        }
+    }
+
+    private async Task DisconnectPeerLockedAsync(bool emitEvent)
+    {
+        var prevPeer = _connectedPeer;
+        _connectedPeer = null;
+        var prevCts = _activeConnCts;
+        _activeConnCts = null;
+        if (prevCts != null)
+        {
+            try { await prevCts.CancelAsync(); } catch { }
+            prevCts.Dispose();
+        }
+        if (emitEvent && prevPeer != null)
+            OnPeerDisconnected?.Invoke(prevPeer.Peer.DeviceIdHex, "Disconnected by user");
+    }
+
+    private async Task RunConnectedKeepaliveAsync(
+        IXspSession session,
+        IXspStream ctrl,
+        byte[] peerId,
+        string peerIdHex,
+        CancellationTokenSource keepaliveCts)
+    {
+        try
+        {
+            await using (session)
+            await using (ctrl)
+            {
+                var token = keepaliveCts.Token;
+                while (!token.IsCancellationRequested)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(12), token);
+                    byte[] nonce = RandomNumberGenerator.GetBytes(8);
+                    await ctrl.WriteFrameAsync(MakeFrame(MessageType.Ping, XspConstants.FlagAckRequested, peerId, nonce), token);
+                    using var respCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    respCts.CancelAfter(TimeSpan.FromSeconds(8));
+                    var pong = await ctrl.ReadFrameAsync(respCts.Token);
+                    if (pong == null || pong.Header.MsgType != MessageType.Pong || !pong.Payload.AsSpan().SequenceEqual(nonce))
+                        break;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch { }
+
+        if (!keepaliveCts.IsCancellationRequested &&
+            _connectedPeer?.Peer.DeviceIdHex.Equals(peerIdHex, StringComparison.OrdinalIgnoreCase) == true &&
+            ReferenceEquals(_activeConnCts, keepaliveCts))
+        {
+            _connectedPeer = null;
+            _activeConnCts = null;
+            OnPeerDisconnected?.Invoke(peerIdHex, "Connection lost");
+        }
     }
 
     /// <summary>
@@ -401,16 +561,72 @@ public sealed class XspTransferEngine : IAsyncDisposable
             byte[] peerId = helloFrame.Header.SenderDeviceId;
             string peerIdHex = Convert.ToHexStringLower(peerId);
 
+            var (ecPriv, ecPub) = X25519.GenerateKeyPair();
+            byte[] respNonce = RandomNumberGenerator.GetBytes(32);
             var respHello = BuildSignedHello(
                 XspConstants.Version1_0,
-                RandomNumberGenerator.GetBytes(32),
-                RandomNumberGenerator.GetBytes(32));
+                respNonce,
+                ecPub);
+            byte[] shared = X25519.ComputeSharedSecret(ecPriv, peerHello.X25519Ephemeral32);
+            string sasCode = SasPairing.DeriveSasCode(shared, peerHello.Nonce32, respNonce, peerId, Identity.DeviceId);
             await ctrl.WriteFrameAsync(MakeFrame(MessageType.HelloAck, 0, peerId, XspCodec.EncodeHello(respHello)), ct);
 
-            var offerFrame = await ctrl.ReadFrameAsync(ct);
-            if (offerFrame == null || offerFrame.Header.MsgType != MessageType.TransferOffer) return;
-            replay.ValidateAndRecord(offerFrame.Header.MessageId, offerFrame.Header.TimestampMs,
-                (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            XspFrame? offerFrame = null;
+            bool wasConnectedPing = false;
+            while (!ct.IsCancellationRequested)
+            {
+                var nextFrame = await ctrl.ReadFrameAsync(ct);
+                if (nextFrame == null)
+                {
+                    if (wasConnectedPing)
+                        OnPeerDisconnected?.Invoke(peerIdHex, "Peer closed connection");
+                    return;
+                }
+                replay.ValidateAndRecord(nextFrame.Header.MessageId, nextFrame.Header.TimestampMs,
+                    (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+
+                if (nextFrame.Header.MsgType == MessageType.Ping)
+                {
+                    await ctrl.WriteFrameAsync(MakeFrame(MessageType.Pong, 0, peerId, nextFrame.Payload), ct);
+                    if (!wasConnectedPing && !peerId.AsSpan().SequenceEqual(Identity.DeviceId))
+                    {
+                        wasConnectedPing = true;
+                        var remoteIp = session.RemoteEndPoint?.Address ?? System.Net.IPAddress.Loopback;
+                        DiscoveredPeer? peerObj = null;
+                        if (_discovery != null)
+                        {
+                            if (!_discovery.TryGetPeer(peerIdHex, out peerObj) || peerObj == null)
+                            {
+                                peerObj = new DiscoveredPeer(
+                                    peerId, peerIdHex, $"Peer ({remoteIp})", "XShare Device", OsType.Unknown,
+                                    remoteIp, 48555, 48556, 8, XspConstants.DefaultChunkSize,
+                                    DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), TrustedDeviceIdsHex.Contains(peerIdHex), true);
+                            }
+                            _discovery.PromoteVerifiedPeer(peerObj);
+                            if (_discovery.TryGetPeer(peerIdHex, out var latest) && latest != null)
+                                peerObj = latest;
+                        }
+                        else
+                        {
+                            peerObj = new DiscoveredPeer(
+                                peerId, peerIdHex, $"Peer ({remoteIp})", "XShare Device", OsType.Unknown,
+                                remoteIp, 48555, 48556, 8, XspConstants.DefaultChunkSize,
+                                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), TrustedDeviceIdsHex.Contains(peerIdHex), true);
+                        }
+                        if (_connectedPeer == null)
+                            _connectedPeer = new ConnectedPeerSession(peerObj, sasCode, session.TransportLabel);
+                        OnPeerConnected?.Invoke(peerObj, sasCode, session.TransportLabel);
+                    }
+                    continue;
+                }
+                if (nextFrame.Header.MsgType == MessageType.TransferOffer)
+                {
+                    offerFrame = nextFrame;
+                    break;
+                }
+                return;
+            }
+            if (offerFrame == null) return;
 
             var offer = XspCodec.DecodeTransferOffer(offerFrame.Payload);
             if (offer.ExpiresAtMs < (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
@@ -607,17 +823,25 @@ public sealed class XspTransferEngine : IAsyncDisposable
         }
     }
 
-    private async Task PerformClientHandshakeAsync(IXspStream ctrl, byte[] peerId, CancellationToken ct)
+    private async Task<(byte[] ActualPeerId, string SasCode)> PerformClientHandshakeAsync(
+        IXspStream ctrl,
+        byte[] peerId,
+        CancellationToken ct)
     {
-        var hello = BuildSignedHello(
-            0,
-            RandomNumberGenerator.GetBytes(32),
-            RandomNumberGenerator.GetBytes(32));
+        var (ecPriv, ecPub) = X25519.GenerateKeyPair();
+        byte[] clientNonce = RandomNumberGenerator.GetBytes(32);
+        var hello = BuildSignedHello(0, clientNonce, ecPub);
         await ctrl.WriteFrameAsync(MakeFrame(MessageType.Hello, XspConstants.FlagAckRequested, peerId, XspCodec.EncodeHello(hello)), ct);
         var ack = await ctrl.ReadFrameAsync(ct) ?? throw new EndOfStreamException("Missing HelloAck.");
         if (ack.Header.MsgType != MessageType.HelloAck)
             throw new InvalidDataException("Expected HelloAck.");
-        VerifyPeerHello(XspCodec.DecodeHello(ack.Payload), ack.Header.SenderDeviceId);
+        var ackHello = XspCodec.DecodeHello(ack.Payload);
+        VerifyPeerHello(ackHello, ack.Header.SenderDeviceId);
+        if (ack.Header.SenderDeviceId.AsSpan().SequenceEqual(Identity.DeviceId))
+            throw new InvalidOperationException("Cannot connect to your own device.");
+        byte[] shared = X25519.ComputeSharedSecret(ecPriv, ackHello.X25519Ephemeral32);
+        string sas = SasPairing.DeriveSasCode(shared, clientNonce, ackHello.Nonce32, Identity.DeviceId, ack.Header.SenderDeviceId);
+        return (ack.Header.SenderDeviceId, sas);
     }
 
     private HelloPayload BuildSignedHello(ushort selectedVersion, byte[] nonce32, byte[] x25519Pub32)
@@ -704,10 +928,12 @@ public sealed class XspTransferEngine : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        await DisconnectPeerLockedAsync(emitEvent: false);
         if (_cts != null) await _cts.CancelAsync();
         if (_discovery != null) await _discovery.DisposeAsync();
         if (_quicListener != null) await _quicListener.DisposeAsync();
         _tcpListener?.Stop();
+        _connectLock.Dispose();
         _memoryBudget.Dispose();
     }
 }

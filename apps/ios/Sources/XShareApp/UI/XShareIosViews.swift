@@ -15,14 +15,13 @@ private enum XSharePalette {
 }
 
 public enum XShareIosTab: Int, CaseIterable {
-    case home, discover, send, receive, transfers, history, settings
+    case connect, share, history, settings
 }
 
 public struct XShareRootView: View {
     @ObservedObject var engine: XspTransferEngine
     @ObservedObject var wireless: AppleWirelessCoordinator
-    @State private var selectedTab: XShareIosTab = .home
-    @State private var selectedPeerIds: Set<String> = []
+    @State private var selectedTab: XShareIosTab = .connect
 
     public init(engine: XspTransferEngine) {
         self.engine = engine
@@ -31,26 +30,14 @@ public struct XShareRootView: View {
 
     public var body: some View {
         TabView(selection: $selectedTab) {
-            HomeDashboardView(engine: engine, wireless: wireless, selectedPeerIds: $selectedPeerIds, selectedTab: $selectedTab)
-                .tabItem { Label("Home", systemImage: "house.fill") }
-                .tag(XShareIosTab.home)
+            ConnectDeviceView(engine: engine, wireless: wireless, selectedTab: $selectedTab)
+                .tabItem { Label("Connect", systemImage: "dot.radiowaves.left.and.right") }
+                .tag(XShareIosTab.connect)
 
-            DeviceDiscoveryView(engine: engine, wireless: wireless, selectedPeerIds: $selectedPeerIds)
-                .tabItem { Label("Discover", systemImage: "dot.radiowaves.left.and.right") }
-                .tag(XShareIosTab.discover)
-
-            SendFilesView(engine: engine, wireless: wireless, selectedPeerIds: $selectedPeerIds, selectedTab: $selectedTab)
-                .tabItem { Label("Send", systemImage: "paperplane.fill") }
-                .tag(XShareIosTab.send)
-
-            ReceiveFilesView(engine: engine, wireless: wireless)
-                .tabItem { Label("Receive", systemImage: "tray.and.arrow.down.fill") }
+            ShareWorkspaceView(engine: engine, wireless: wireless, selectedTab: $selectedTab)
+                .tabItem { Label("Share", systemImage: "paperplane.fill") }
                 .badge(engine.pendingOffer == nil ? 0 : 1)
-                .tag(XShareIosTab.receive)
-
-            TransferDashboardView(engine: engine)
-                .tabItem { Label("Transfers", systemImage: "arrow.up.arrow.down.circle.fill") }
-                .tag(XShareIosTab.transfers)
+                .tag(XShareIosTab.share)
 
             TransferHistoryView(engine: engine)
                 .tabItem { Label("History", systemImage: "clock.arrow.circlepath") }
@@ -62,6 +49,11 @@ public struct XShareRootView: View {
         }
         .preferredColorScheme(.dark)
         .tint(XSharePalette.blue)
+        .onChange(of: engine.connectedPeer?.peer.deviceIdHex) { newId in
+            if newId != nil {
+                selectedTab = .share
+            }
+        }
         .sheet(item: $engine.pendingOffer) { offer in
             IncomingOfferConsentSheet(offer: offer) { accept in
                 engine.respondToPendingOffer(accept: accept)
@@ -70,78 +62,57 @@ public struct XShareRootView: View {
     }
 }
 
-// MARK: - 1. Home Dashboard
-private struct HomeDashboardView: View {
+private struct ConnectionStatusHeader: View {
     @ObservedObject var engine: XspTransferEngine
     @ObservedObject var wireless: AppleWirelessCoordinator
-    @Binding var selectedPeerIds: Set<String>
     @Binding var selectedTab: XShareIosTab
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(engine.deviceName).font(.title2.bold()).foregroundColor(.white)
-                        Text(engine.statusBanner).font(.subheadline).foregroundColor(.white.opacity(0.9))
-                        Text("My IP: \(wireless.localIpv4) • \(wireless.bleStateText) • QUIC :\(engine.listeningQuicPort)")
-                            .font(.caption)
-                            .foregroundColor(.white.opacity(0.8))
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(20)
-                    .background(XSharePalette.accentGradient)
-                    .cornerRadius(22)
-
-                    HStack(spacing: 12) {
-                        Button { selectedTab = .send } label: {
-                            Label("Send Files", systemImage: "arrow.up.circle.fill")
-                                .frame(maxWidth: .infinity).padding(.vertical, 14)
-                        }
-                        .buttonStyle(.borderedProminent)
-
-                        Button { selectedTab = .receive } label: {
-                            Label("Receive", systemImage: "arrow.down.circle.fill")
-                                .frame(maxWidth: .infinity).padding(.vertical, 14)
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    Text("Nearby Devices (\(wireless.peers.count))").font(.headline)
-                    if wireless.peers.isEmpty {
-                        Text("Scanning via BLE, Bonjour (_xshare._tcp) & UDP 48554. Open XShare on Windows/Android/Mac or use Discover to enter a direct IP.")
-                            .font(.footnote)
-                            .foregroundColor(.secondary)
-                            .padding()
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(XSharePalette.card)
-                            .cornerRadius(16)
-                    } else {
-                        ForEach(wireless.peers) { peer in
-                            PeerRowCard(peer: peer, isSelected: selectedPeerIds.contains(peer.id)) {
-                                toggleSelection(peer.id)
-                            }
-                        }
-                    }
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                if let conn = engine.connectedPeer {
+                    Text("● Connected: \(conn.peer.deviceName)")
+                        .font(.subheadline.bold())
+                        .foregroundColor(.white)
+                    Text("\(conn.transportLabel) • Code \(conn.sasCode)")
+                        .font(.caption)
+                        .foregroundColor(Color(red: 0.65, green: 0.95, blue: 0.82))
+                } else {
+                    Text(engine.isConnecting ? "Connecting..." : "Step 1: Connect a Device")
+                        .font(.subheadline.bold())
+                        .foregroundColor(.white)
+                    Text("Your IP: \(wireless.localIpv4) • Hidden from discovery")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
-                .padding()
             }
-            .background(XSharePalette.bg)
-            .navigationTitle("XShare")
+            Spacer()
+            if engine.connectedPeer != nil {
+                Button("Share") { selectedTab = .share }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                Button("Disconnect") { engine.disconnectPeer() }
+                    .buttonStyle(.bordered)
+                    .tint(XSharePalette.red)
+                    .controlSize(.small)
+            }
         }
-    }
-
-    private func toggleSelection(_ id: String) {
-        if selectedPeerIds.contains(id) { selectedPeerIds.remove(id) }
-        else { selectedPeerIds.insert(id) }
+        .padding(14)
+        .background(engine.connectedPeer != nil ? Color(red: 0.055, green: 0.18, blue: 0.15) : XSharePalette.card)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .stroke(engine.connectedPeer != nil ? XSharePalette.green : Color.clear, lineWidth: 1.5)
+        )
+        .cornerRadius(14)
     }
 }
 
-// MARK: - 2. Device Discovery
-private struct DeviceDiscoveryView: View {
+// MARK: - 1. Step 1: Connect Device (Self-Filtered Nearby Devices + Direct IP)
+private struct ConnectDeviceView: View {
     @ObservedObject var engine: XspTransferEngine
     @ObservedObject var wireless: AppleWirelessCoordinator
-    @Binding var selectedPeerIds: Set<String>
+    @Binding var selectedTab: XShareIosTab
+
     @State private var manualIp = ""
     @State private var hotspotSsid = ""
     @State private var hotspotPass = ""
@@ -149,19 +120,66 @@ private struct DeviceDiscoveryView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("Direct IP Fallback") {
-                    HStack {
-                        TextField("Peer IP (e.g. 192.168.1.9)", text: $manualIp)
-                            .keyboardType(.decimalPad)
-                        Button("Add") {
-                            wireless.injectDirectPeer(host: manualIp)
-                            manualIp = ""
+                Section {
+                    ConnectionStatusHeader(engine: engine, wireless: wireless, selectedTab: $selectedTab)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets())
+                }
+
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Your Device: \(engine.deviceName)")
+                            .font(.headline).foregroundColor(.white)
+                        Text("IP: \(wireless.localIpv4) • \(wireless.bleStateText) • QUIC :\(engine.listeningQuicPort)")
+                            .font(.caption).foregroundColor(.white.opacity(0.85))
+                        Text(engine.statusBanner)
+                            .font(.caption2).foregroundColor(.white.opacity(0.75))
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+                    .background(XSharePalette.accentGradient)
+                    .cornerRadius(16)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets())
+                }
+
+                Section("Nearby Devices (\(wireless.peers.count))") {
+                    if wireless.peers.isEmpty {
+                        Text("Scanning BLE, Bonjour (_xshare._tcp) & UDP 48554 for other XShare devices. Your own iPhone is filtered out.")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                            .listRowBackground(XSharePalette.card)
+                    } else {
+                        ForEach(wireless.peers) { peer in
+                            let isConnected = engine.connectedPeer?.peer.deviceIdHex == peer.deviceIdHex
+                            PeerConnectRow(
+                                peer: peer,
+                                isConnected: isConnected,
+                                isBusy: engine.isConnecting,
+                                onConnect: { engine.connectToPeer(peer) },
+                                onDisconnect: { engine.disconnectPeer() }
+                            )
+                            .listRowBackground(XSharePalette.card)
                         }
-                        .disabled(manualIp.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
                 }
 
-                Section("Join Android/Windows Hotspot (Offline)") {
+                Section("Connect Directly by IP") {
+                    HStack {
+                        TextField("Peer IP (e.g. 192.168.1.9)", text: $manualIp)
+                            .keyboardType(.decimalPad)
+                        Button("Connect") {
+                            if let peer = wireless.injectDirectPeer(host: manualIp) {
+                                engine.connectToPeer(peer)
+                            }
+                            manualIp = ""
+                        }
+                        .disabled(engine.isConnecting || manualIp.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                    .listRowBackground(XSharePalette.card)
+                }
+
+                Section("Join Offline Hotspot (Optional)") {
                     TextField("Hotspot SSID", text: $hotspotSsid)
                     SecureField("Passphrase", text: $hotspotPass)
                     Button("Connect Wi-Fi Hotspot") {
@@ -172,20 +190,10 @@ private struct DeviceDiscoveryView: View {
                         Text(wireless.hotspotNotice).font(.caption).foregroundColor(XSharePalette.cyan)
                     }
                 }
-
-                Section("Nearby Devices (\(wireless.peers.count))") {
-                    ForEach(wireless.peers) { peer in
-                        PeerRowCard(peer: peer, isSelected: selectedPeerIds.contains(peer.id)) {
-                            if selectedPeerIds.contains(peer.id) { selectedPeerIds.remove(peer.id) }
-                            else { selectedPeerIds.insert(peer.id) }
-                        }
-                        .listRowBackground(XSharePalette.card)
-                    }
-                }
             }
             .scrollContentBackground(.hidden)
             .background(XSharePalette.bg)
-            .navigationTitle("Discover")
+            .navigationTitle("XShare")
             .toolbar {
                 Button { wireless.refreshDiscovery() } label: { Image(systemName: "arrow.clockwise") }
             }
@@ -193,11 +201,10 @@ private struct DeviceDiscoveryView: View {
     }
 }
 
-// MARK: - 3. Send Files
-private struct SendFilesView: View {
+// MARK: - 2. Step 2: Single-Connection Share Workspace
+private struct ShareWorkspaceView: View {
     @ObservedObject var engine: XspTransferEngine
     @ObservedObject var wireless: AppleWirelessCoordinator
-    @Binding var selectedPeerIds: Set<String>
     @Binding var selectedTab: XShareIosTab
 
     @State private var showFilePicker = false
@@ -206,55 +213,128 @@ private struct SendFilesView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 12) {
-                HStack(spacing: 8) {
-                    Button("Files") { showFilePicker = true }.buttonStyle(.borderedProminent)
-                    Button("Folder") { showFolderPicker = true }.buttonStyle(.bordered)
-                    PhotosPicker("Photos/Video", selection: $photoItems, matching: .any(of: [.images, .videos]))
-                        .buttonStyle(.bordered)
+            List {
+                Section {
+                    ConnectionStatusHeader(engine: engine, wireless: wireless, selectedTab: $selectedTab)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets())
                 }
-                .padding(.top, 8)
 
-                List {
-                    Section("Staged Items (\(engine.stagedFileURLs.count))") {
+                if let conn = engine.connectedPeer {
+                    Section("Send to \(conn.peer.deviceName)") {
+                        HStack(spacing: 8) {
+                            Button("Files") { showFilePicker = true }.buttonStyle(.borderedProminent)
+                            Button("Folder") { showFolderPicker = true }.buttonStyle(.bordered)
+                            PhotosPicker("Photos/Video", selection: $photoItems, matching: .any(of: [.images, .videos]))
+                                .buttonStyle(.bordered)
+                        }
+                        .padding(.vertical, 4)
+
                         ForEach(engine.stagedFileURLs, id: \.self) { url in
                             Text(url.lastPathComponent).lineLimit(1)
                         }
                         if !engine.stagedFileURLs.isEmpty {
                             Button("Clear Queue", role: .destructive) { engine.clearStaged() }
                         }
-                    }
 
-                    Section("Select Recipients (\(selectedPeerIds.count))") {
-                        ForEach(wireless.peers) { peer in
-                            PeerRowCard(peer: peer, isSelected: selectedPeerIds.contains(peer.id)) {
-                                if selectedPeerIds.contains(peer.id) { selectedPeerIds.remove(peer.id) }
-                                else { selectedPeerIds.insert(peer.id) }
+                        Button {
+                            engine.sendStagedFilesToConnected()
+                        } label: {
+                            Text("Send \(engine.stagedFileURLs.count) Item(s) to \(conn.peer.deviceName)")
+                                .fontWeight(.semibold)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(engine.stagedFileURLs.isEmpty)
+                    }
+                } else {
+                    Section {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("No Device Connected").font(.headline)
+                            Text("Connect to one target device in Step 1 first to send files over a dedicated static connection.")
+                                .font(.caption).foregroundColor(.secondary)
+                            Button("← Step 1: Go to Connect") { selectedTab = .connect }
+                                .buttonStyle(.borderedProminent)
+                        }
+                        .padding(.vertical, 6)
+                        .listRowBackground(XSharePalette.cardAlt)
+                    }
+                }
+
+                if let offer = engine.pendingOffer {
+                    Section("Incoming Transfer Request") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("From \(offer.senderName)").font(.headline)
+                            Text("\(offer.totalFiles) file(s) • \(formatBytes(offer.totalBytes))").foregroundColor(XSharePalette.cyan)
+                            HStack(spacing: 12) {
+                                Button("Accept") { engine.respondToPendingOffer(accept: true) }
+                                    .buttonStyle(.borderedProminent).tint(XSharePalette.green)
+                                Button("Reject") { engine.respondToPendingOffer(accept: false) }
+                                    .buttonStyle(.bordered).tint(XSharePalette.red)
                             }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                Section("Master Transfer Progress (\(engine.activeTransfers.count))") {
+                    let items = Array(engine.activeTransfers.values)
+                    if items.isEmpty {
+                        Text("Listening on IP \(wireless.localIpv4) • Saved to Files → On My iPhone → XShare")
+                            .font(.caption).foregroundColor(.secondary)
+                    } else {
+                        let masterTotal = items.reduce(UInt64(0)) { $0 + $1.totalBytes }
+                        let masterDone = items.reduce(UInt64(0)) { $0 + min($1.bytesTransferred, $1.totalBytes) }
+                        let activeSpeed = items.filter { $0.state != "Completed" && !$0.state.hasPrefix("Failed") }
+                            .reduce(0.0) { $0 + $1.speedBytesPerSec }
+                        let allDone = items.allSatisfy { $0.state == "Completed" }
+                        let rawFrac = masterTotal > 0 ? min(1.0, Double(masterDone) / Double(masterTotal)) : 0.0
+                        let masterFrac = allDone ? 1.0 : min(0.99, rawFrac)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(items.count > 1 ? "Master Progress (\(items.count) transfers at once)" : "Master Progress")
+                                .font(.headline)
+                            ProgressView(value: masterFrac)
+                            if allDone {
+                                Text("Completed • \(formatBytes(masterTotal)) (SHA-256 Verified)")
+                                    .font(.caption).foregroundColor(XSharePalette.green)
+                            } else if rawFrac >= 0.99 && masterDone >= masterTotal && masterTotal > 0 {
+                                Text("Verifying SHA-256... (99%)")
+                                    .font(.caption).foregroundColor(XSharePalette.cyan)
+                            } else {
+                                Text("\(Int(masterFrac * 100))% • \(formatBytes(masterDone)) / \(formatBytes(masterTotal)) • \(formatBytes(UInt64(activeSpeed)))/s")
+                                    .font(.caption).foregroundColor(XSharePalette.cyan)
+                            }
+                        }
+                        .padding(.vertical, 6)
+
+                        ForEach(items) { item in
+                            let rawItemFrac = item.totalBytes > 0 ? min(1.0, Double(item.bytesTransferred) / Double(item.totalBytes)) : 0
+                            let frac = item.state == "Completed" ? 1.0 : min(0.99, rawItemFrac)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("\(item.peerName): \(item.fileName)").font(.subheadline.bold())
+                                ProgressView(value: frac)
+                                Text(item.state == "Completed"
+                                    ? "Completed (\(formatBytes(item.totalBytes)))"
+                                    : "\(Int(frac * 100))% • \(formatBytes(item.bytesTransferred)) / \(formatBytes(item.totalBytes)) • \(formatBytes(UInt64(item.speedBytesPerSec)))/s • ETA \(formatEta(item.etaSeconds))")
+                                    .font(.caption).foregroundColor(.secondary)
+                                if item.state != "Completed" {
+                                    HStack(spacing: 10) {
+                                        Button("Pause") { engine.setPaused(item.transferIdHex, paused: true) }.buttonStyle(.bordered)
+                                        Button("Resume") { engine.setPaused(item.transferIdHex, paused: false) }.buttonStyle(.bordered)
+                                        Button("Cancel", role: .destructive) { engine.cancelTransfer(item.transferIdHex) }.buttonStyle(.bordered)
+                                    }
+                                }
+                            }
+                            .padding(.vertical, 4)
                         }
                     }
                 }
-                .scrollContentBackground(.hidden)
-
-                Button {
-                    let chosen = wireless.peers.filter { selectedPeerIds.contains($0.id) }
-                    engine.sendStagedFiles(to: chosen)
-                    selectedTab = .transfers
-                } label: {
-                    Text("Send to \(selectedPeerIds.count) Device(s)")
-                        .fontWeight(.semibold)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 14)
-                        .background(XSharePalette.accentGradient)
-                        .foregroundColor(.white)
-                        .cornerRadius(14)
-                }
-                .disabled(engine.stagedFileURLs.isEmpty || selectedPeerIds.isEmpty)
-                .padding(.horizontal)
-                .padding(.bottom, 10)
             }
+            .scrollContentBackground(.hidden)
             .background(XSharePalette.bg)
-            .navigationTitle("Send Files")
+            .navigationTitle("Share")
             .sheet(isPresented: $showFilePicker) {
                 DocumentPickerSheet(contentTypes: [.item], allowsMultiple: true) { urls in
                     engine.addStagedURLs(urls)
@@ -275,93 +355,7 @@ private struct SendFilesView: View {
     }
 }
 
-// MARK: - 4. Receive Files
-private struct ReceiveFilesView: View {
-    @ObservedObject var engine: XspTransferEngine
-    @ObservedObject var wireless: AppleWirelessCoordinator
-
-    var body: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 16) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Receiver Active").font(.headline).foregroundColor(XSharePalette.cyan)
-                    Text("IP: \(wireless.localIpv4) • QUIC :\(engine.listeningQuicPort) • TLS :\(engine.listeningTcpPort)")
-                        .font(.caption).foregroundColor(.secondary)
-                    Text("Saved to Files app → On My iPhone → XShare")
-                        .font(.caption).foregroundColor(.secondary)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding()
-                .background(XSharePalette.card)
-                .cornerRadius(16)
-
-                if let offer = engine.pendingOffer {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Incoming from \(offer.senderName)").font(.title3.bold())
-                        Text("\(offer.totalFiles) file(s) • \(formatBytes(offer.totalBytes))")
-                            .foregroundColor(XSharePalette.cyan)
-                        ForEach(offer.files.prefix(5)) { f in
-                            Text("• \(f.relativePath)").font(.caption).foregroundColor(.secondary)
-                        }
-                        HStack(spacing: 12) {
-                            Button("Accept") { engine.respondToPendingOffer(accept: true) }
-                                .buttonStyle(.borderedProminent).tint(XSharePalette.green)
-                            Button("Reject") { engine.respondToPendingOffer(accept: false) }
-                                .buttonStyle(.bordered).tint(XSharePalette.red)
-                        }
-                    }
-                    .padding()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(XSharePalette.cardAlt)
-                    .cornerRadius(18)
-                } else {
-                    Text("Waiting for incoming transfers. Auto-accept is disabled by default.")
-                        .foregroundColor(.secondary)
-                        .padding()
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(XSharePalette.card)
-                        .cornerRadius(16)
-                }
-                Spacer()
-            }
-            .padding()
-            .background(XSharePalette.bg)
-            .navigationTitle("Receive Files")
-        }
-    }
-}
-
-// MARK: - 5. Transfer Dashboard
-private struct TransferDashboardView: View {
-    @ObservedObject var engine: XspTransferEngine
-
-    var body: some View {
-        NavigationStack {
-            List {
-                ForEach(Array(engine.activeTransfers.values)) { item in
-                    let frac = item.totalBytes > 0 ? min(1.0, Double(item.bytesTransferred) / Double(item.totalBytes)) : 0
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("\(item.peerName): \(item.fileName)").font(.headline)
-                        ProgressView(value: frac)
-                        Text("\(formatBytes(item.bytesTransferred)) / \(formatBytes(item.totalBytes)) • \(formatBytes(UInt64(item.speedBytesPerSec)))/s • ETA \(formatEta(item.etaSeconds))")
-                            .font(.caption).foregroundColor(.secondary)
-                        HStack(spacing: 10) {
-                            Button("Pause") { engine.setPaused(item.transferIdHex, paused: true) }.buttonStyle(.bordered)
-                            Button("Resume") { engine.setPaused(item.transferIdHex, paused: false) }.buttonStyle(.bordered)
-                            Button("Cancel", role: .destructive) { engine.cancelTransfer(item.transferIdHex) }.buttonStyle(.bordered)
-                        }
-                    }
-                    .padding(.vertical, 6)
-                }
-            }
-            .scrollContentBackground(.hidden)
-            .background(XSharePalette.bg)
-            .navigationTitle("Transfers")
-        }
-    }
-}
-
-// MARK: - 6. Transfer History
+// MARK: - 3. Transfer History
 private struct TransferHistoryView: View {
     @ObservedObject var engine: XspTransferEngine
 
@@ -381,7 +375,7 @@ private struct TransferHistoryView: View {
     }
 }
 
-// MARK: - 7. Settings
+// MARK: - 4. Settings
 private struct SettingsView: View {
     @ObservedObject var engine: XspTransferEngine
     @ObservedObject var wireless: AppleWirelessCoordinator
@@ -412,30 +406,37 @@ private struct SettingsView: View {
     }
 }
 
-private struct PeerRowCard: View {
+private struct PeerConnectRow: View {
     let peer: DiscoveredPeer
-    let isSelected: Bool
-    let onTap: () -> Void
+    let isConnected: Bool
+    let isBusy: Bool
+    let onConnect: () -> Void
+    let onDisconnect: () -> Void
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: iconForOs(peer.osType)).foregroundColor(XSharePalette.cyan).font(.title3)
+            Image(systemName: iconForOs(peer.osType))
+                .foregroundColor(isConnected ? XSharePalette.green : XSharePalette.cyan)
+                .font(.title3)
             VStack(alignment: .leading, spacing: 2) {
                 Text(peer.deviceName).fontWeight(.semibold)
-                Text("\(peer.osType.displayName) • \(peer.host):\(peer.quicPort) • \(peer.transportLabel)")
+                Text("\(peer.osType.displayName) • \(peer.host):\(peer.quicPort)")
                     .font(.caption).foregroundColor(.secondary)
             }
             Spacer()
-            if isSelected {
-                Image(systemName: "checkmark.circle.fill").foregroundColor(XSharePalette.blue)
+            if isConnected {
+                Button("Connected", action: onDisconnect)
+                    .buttonStyle(.bordered)
+                    .tint(XSharePalette.green)
+                    .controlSize(.small)
+            } else {
+                Button("Connect", action: onConnect)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isBusy)
+                    .controlSize(.small)
             }
         }
-        .padding(12)
-        .background(XSharePalette.card)
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(isSelected ? XSharePalette.blue : Color.clear, lineWidth: 2))
-        .cornerRadius(14)
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onTap)
+        .padding(.vertical, 4)
     }
 
     private func iconForOs(_ os: XspOsType) -> String {

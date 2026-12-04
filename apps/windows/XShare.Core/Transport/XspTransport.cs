@@ -19,6 +19,7 @@ public interface IXspSession : IAsyncDisposable
 {
     bool SupportsParallelStreams { get; }
     string TransportLabel { get; }
+    IPEndPoint? RemoteEndPoint { get; }
     Task<IXspStream> OpenStreamAsync(CancellationToken ct = default);
     Task<IXspStream> AcceptStreamAsync(CancellationToken ct = default);
 }
@@ -45,6 +46,7 @@ internal sealed class QuicXspSession(QuicConnection conn) : IXspSession
 {
     public bool SupportsParallelStreams => true;
     public string TransportLabel => "QUIC (TLS 1.3)";
+    public IPEndPoint? RemoteEndPoint => conn.RemoteEndPoint;
 
     public async Task<IXspStream> OpenStreamAsync(CancellationToken ct = default)
     {
@@ -66,6 +68,7 @@ internal sealed class TcpTlsXspSession(TcpClient tcp, SslStream ssl) : IXspSessi
     private int _claimed;
     public bool SupportsParallelStreams => false;
     public string TransportLabel => "TCP + TLS 1.3";
+    public IPEndPoint? RemoteEndPoint => tcp.Client.RemoteEndPoint as IPEndPoint;
 
     public Task<IXspStream> OpenStreamAsync(CancellationToken ct = default)
     {

@@ -31,6 +31,15 @@ object XShareNative {
     )
 
     @JvmStatic
+    external fun nativeConnectPeer(handle: Long, peerIdHex: String): Boolean
+
+    @JvmStatic
+    external fun nativeDisconnectPeer(handle: Long)
+
+    @JvmStatic
+    external fun nativeSetLocalIps(handle: Long, ipsJson: String)
+
+    @JvmStatic
     external fun nativeGetDeviceIdHex(handle: Long): String
 
     @JvmStatic

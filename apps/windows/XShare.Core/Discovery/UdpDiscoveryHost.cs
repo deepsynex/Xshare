@@ -19,7 +19,8 @@ public sealed record DiscoveredPeer(
     ushort MaxStreams,
     uint MaxChunkSize,
     long LastSeenMs,
-    bool Trusted);
+    bool Trusted,
+    bool IsVerified = false);
 
 public sealed class UdpDiscoveryHost : IAsyncDisposable
 {
@@ -28,7 +29,6 @@ public sealed class UdpDiscoveryHost : IAsyncDisposable
 
     private readonly UdpClient _udp;
     private readonly DeviceIdentity _identity;
-    private readonly string _deviceName;
     private readonly string _deviceModel;
     private readonly ushort _quicPort;
     private readonly ushort _tcpPort;
@@ -37,7 +37,9 @@ public sealed class UdpDiscoveryHost : IAsyncDisposable
     private Task? _recvTask;
     private Task? _announceTask;
 
+    public string DeviceName { get; set; }
     public event Action<DiscoveredPeer>? PeerUpdated;
+    public event Action<string>? PeerRemoved;
     public bool Discoverable { get; set; } = true;
 
     public UdpDiscoveryHost(
@@ -49,7 +51,7 @@ public sealed class UdpDiscoveryHost : IAsyncDisposable
         int discoveryPort = DefaultDiscoveryPort)
     {
         _identity = identity;
-        _deviceName = deviceName;
+        DeviceName = deviceName;
         _deviceModel = deviceModel;
         _quicPort = quicPort;
         _tcpPort = tcpPort;
@@ -78,14 +80,91 @@ public sealed class UdpDiscoveryHost : IAsyncDisposable
         }
     }
 
+    public static HashSet<IPAddress> GetOwnLocalAddresses()
+    {
+        var result = new HashSet<IPAddress> { IPAddress.Loopback, IPAddress.IPv6Loopback };
+        try
+        {
+            foreach (var ni in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
+                foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                {
+                    IPAddress normalized = ua.Address.IsIPv4MappedToIPv6 ? ua.Address.MapToIPv4() : ua.Address;
+                    result.Add(normalized);
+                }
+            }
+        }
+        catch { }
+        return result;
+    }
+
+    public bool IsSelfPeer(byte[] deviceId, string deviceIdHex, IPAddress addr, ushort quicPort, ushort tcpPort)
+    {
+        if (deviceId.AsSpan().SequenceEqual(_identity.DeviceId))
+            return true;
+        if (deviceIdHex.Equals(_identity.DeviceIdHex, StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (deviceIdHex.Length >= 16 && _identity.DeviceIdHex.StartsWith(deviceIdHex[..16], StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        IPAddress normalized = addr.IsIPv4MappedToIPv6 ? addr.MapToIPv4() : addr;
+        bool ownPort = (quicPort > 0 && quicPort == _quicPort) || (tcpPort > 0 && tcpPort == _tcpPort);
+        if (ownPort && (IPAddress.IsLoopback(normalized) || GetOwnLocalAddresses().Contains(normalized)))
+            return true;
+        return false;
+    }
+
     public IReadOnlyList<DiscoveredPeer> SnapshotPeers() =>
-        _peers.Values.OrderByDescending(p => p.LastSeenMs).ToList();
+        _peers.Values.Where(p => !IsSelfPeer(p.DeviceId, p.DeviceIdHex, p.Address, p.QuicPort, p.TcpPort))
+            .OrderByDescending(p => p.LastSeenMs)
+            .ToList();
 
     public void InjectDirectPeer(DiscoveredPeer peer)
     {
-        _peers[peer.DeviceIdHex] = peer;
-        PeerUpdated?.Invoke(peer);
+        if (IsSelfPeer(peer.DeviceId, peer.DeviceIdHex, peer.Address, peer.QuicPort, peer.TcpPort))
+            return;
+
+        IPAddress normalized = peer.Address.IsIPv4MappedToIPv6 ? peer.Address.MapToIPv4() : peer.Address;
+        if (!peer.IsVerified && _peers.Values.Any(p => p.IsVerified && NormalizeIp(p.Address).Equals(normalized)))
+            return;
+
+        _peers[peer.DeviceIdHex] = peer with { Address = normalized };
+        PeerUpdated?.Invoke(peer with { Address = normalized });
     }
+
+    public void PromoteVerifiedPeer(DiscoveredPeer verifiedPeer, string? oldSyntheticIdHex = null)
+    {
+        if (IsSelfPeer(verifiedPeer.DeviceId, verifiedPeer.DeviceIdHex, verifiedPeer.Address, verifiedPeer.QuicPort, verifiedPeer.TcpPort))
+            return;
+
+        IPAddress normalized = NormalizeIp(verifiedPeer.Address);
+        if (!string.IsNullOrEmpty(oldSyntheticIdHex) &&
+            !oldSyntheticIdHex.Equals(verifiedPeer.DeviceIdHex, StringComparison.OrdinalIgnoreCase))
+        {
+            if (_peers.TryRemove(oldSyntheticIdHex, out _))
+                PeerRemoved?.Invoke(oldSyntheticIdHex);
+        }
+
+        foreach (var kv in _peers.ToArray())
+        {
+            if (!kv.Key.Equals(verifiedPeer.DeviceIdHex, StringComparison.OrdinalIgnoreCase) &&
+                !kv.Value.IsVerified &&
+                NormalizeIp(kv.Value.Address).Equals(normalized))
+            {
+                if (_peers.TryRemove(kv.Key, out _))
+                    PeerRemoved?.Invoke(kv.Key);
+            }
+        }
+
+        var promoted = verifiedPeer with { Address = normalized, IsVerified = true };
+        _peers[promoted.DeviceIdHex] = promoted;
+        PeerUpdated?.Invoke(promoted);
+    }
+
+    public bool TryGetPeer(string deviceIdHex, out DiscoveredPeer? peer) => _peers.TryGetValue(deviceIdHex, out peer);
+
+    private static IPAddress NormalizeIp(IPAddress ip) => ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip;
 
     public void Start()
     {
@@ -106,7 +185,7 @@ public sealed class UdpDiscoveryHost : IAsyncDisposable
             8,
             XspConstants.DefaultChunkSize,
             _identity.PublicKey32,
-            _deviceName,
+            DeviceName,
             _deviceModel);
         var hdr = new XspHeader(
             XspConstants.Version1_0,
@@ -194,9 +273,9 @@ public sealed class UdpDiscoveryHost : IAsyncDisposable
                         ann.MaxStreams,
                         ann.MaxChunkSize,
                         DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                        false);
-                    _peers[hex] = peer;
-                    PeerUpdated?.Invoke(peer);
+                        false,
+                        true);
+                    PromoteVerifiedPeer(peer);
                 }
                 else if (frame.Header.MsgType == MessageType.DiscoveryQuery)
                 {

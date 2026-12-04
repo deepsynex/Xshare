@@ -52,14 +52,21 @@ impl BiStream {
 
 pub enum XspConnection {
     Quic(quinn::Connection),
-    TcpTls(Arc<tokio::sync::Mutex<Option<BiStream>>>),
+    TcpTls(Arc<tokio::sync::Mutex<Option<BiStream>>>, SocketAddr),
 }
 
 impl XspConnection {
+    pub fn remote_addr(&self) -> SocketAddr {
+        match self {
+            Self::Quic(conn) => conn.remote_address(),
+            Self::TcpTls(_, addr) => *addr,
+        }
+    }
+
     pub fn transport_kind(&self) -> TransportKind {
         match self {
             Self::Quic(_) => TransportKind::LanQuic,
-            Self::TcpTls(_) => TransportKind::LanTcpTls,
+            Self::TcpTls(_, _) => TransportKind::LanTcpTls,
         }
     }
 
@@ -79,7 +86,7 @@ impl XspConnection {
                     recv: Box::new(recv),
                 })
             }
-            Self::TcpTls(slot) => slot
+            Self::TcpTls(slot, _) => slot
                 .lock()
                 .await
                 .take()
@@ -99,7 +106,7 @@ impl XspConnection {
                     recv: Box::new(recv),
                 })
             }
-            Self::TcpTls(slot) => slot
+            Self::TcpTls(slot, _) => slot
                 .lock()
                 .await
                 .take()

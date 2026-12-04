@@ -36,6 +36,12 @@ public struct TransferHistoryRecord: Identifiable, Codable, Sendable {
     public let status: String
 }
 
+public struct ConnectedPeerSession: Equatable, Sendable {
+    public let peer: DiscoveredPeer
+    public let sasCode: String
+    public let transportLabel: String
+}
+
 private struct ChunkBitmap: Codable {
     var totalChunks: UInt64
     var bytes: [UInt8]
@@ -84,6 +90,8 @@ public final class XspTransferEngine: ObservableObject {
     @Published public var statusBanner: String = "Starting XShare engine..."
     @Published public var listeningQuicPort: UInt16 = 0
     @Published public var listeningTcpPort: UInt16 = 0
+    @Published public var connectedPeer: ConnectedPeerSession?
+    @Published public var isConnecting: Bool = false
 
     public let identity: XspDeviceIdentity
     public let downloadDirectory: URL
@@ -92,6 +100,8 @@ public final class XspTransferEngine: ObservableObject {
     private let tlsIdentity: sec_identity_t?
     private var quicListener: NWListener?
     private var tcpListener: NWListener?
+    private var activeConnTask: Task<Void, Never>?
+    private var activeConnection: NWConnection?
     private var pendingContinuation: CheckedContinuation<Bool, Never>?
     private var pausedTransfers: Set<String> = []
     private var cancelledTransfers: Set<String> = []
@@ -146,13 +156,150 @@ public final class XspTransferEngine: ObservableObject {
         else { trustedDeviceIdsHex.insert(deviceIdHex) }
     }
 
+    public func connectToPeer(_ peer: DiscoveredPeer) {
+        if wireless.isSelfPeer(deviceId: peer.deviceId, deviceIdHex: peer.deviceIdHex, host: peer.host, quicPort: peer.quicPort, tcpPort: peer.tcpPort) {
+            statusBanner = "Cannot connect to your own device."
+            return
+        }
+        disconnectPeer()
+
+        let useQuic = preferQuic
+        let secId = tlsIdentity
+        isConnecting = true
+        statusBanner = "Connecting to \(peer.deviceName)..."
+
+        activeConnTask = Task.detached { [weak self] in
+            guard let self else { return }
+            do {
+                let (conn, transportLabel) = try await Self.connectBest(
+                    host: peer.host,
+                    quicPort: peer.quicPort,
+                    tcpPort: peer.tcpPort,
+                    preferQuic: useQuic,
+                    tlsId: secId
+                )
+                await MainActor.run { self.activeConnection = conn }
+
+                let x25519 = Curve25519.KeyAgreement.PrivateKey()
+                let clientNonce = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
+                let sig = try self.identity.signHelloTranscript(
+                    minVersion: XspConstants.version1_0,
+                    maxVersion: XspConstants.version1_0,
+                    nonce32: clientNonce,
+                    x25519Pub32: x25519.publicKey.rawRepresentation
+                )
+                let hello = HelloPayload(
+                    minVersion: XspConstants.version1_0,
+                    maxVersion: XspConstants.version1_0,
+                    selectedVersion: 0,
+                    transportMask: XspConstants.transportQuicLan | XspConstants.transportTcpTls,
+                    maxParallelStreams: 8,
+                    preferredChunkSize: XspConstants.defaultChunkSize,
+                    nonce32: clientNonce,
+                    x25519Ephemeral32: x25519.publicKey.rawRepresentation,
+                    ed25519Pubkey32: self.identity.publicKey32,
+                    signature64: sig
+                )
+                try await Self.sendFrame(conn, frame: self.makeFrame(.hello, flags: XspConstants.flagAckRequested, receiverId: peer.deviceId, payload: XspCodec.encodeHello(hello)))
+                let ackFrame = try await Self.readFrame(conn)
+                guard ackFrame.header.msgType == .helloAck else {
+                    throw XspProtocolError.malformedFrame("Expected HelloAck")
+                }
+                let ackHello = try XspCodec.decodeHello(ackFrame.payload)
+                try XspDeviceIdentity.verifyPeerHello(ackHello, senderDeviceId: ackFrame.header.senderDeviceId)
+                let actualId = ackFrame.header.senderDeviceId
+                guard actualId != self.identity.deviceId else {
+                    throw XspProtocolError.malformedFrame("Cannot connect to your own device")
+                }
+                let shared = try x25519.sharedSecretFromKeyAgreement(with: Curve25519.KeyAgreement.PublicKey(rawRepresentation: ackHello.x25519Ephemeral32))
+                let sasCode = shared.withUnsafeBytes { rawBuf in
+                    XspSasPairing.deriveSasCode(
+                        sharedSecret: Data(rawBuf),
+                        initiatorNonce: clientNonce,
+                        responderNonce: ackHello.nonce32,
+                        initiatorId: self.identity.deviceId,
+                        responderId: actualId
+                    )
+                }
+
+                let pingNonce = Data((0..<8).map { _ in UInt8.random(in: 0...255) })
+                try await Self.sendFrame(conn, frame: self.makeFrame(.ping, flags: XspConstants.flagAckRequested, receiverId: actualId, payload: pingNonce))
+                let pong = try await Self.readFrame(conn)
+                guard pong.header.msgType == .pong, pong.payload == pingNonce else {
+                    throw XspProtocolError.malformedFrame("Expected matching Pong")
+                }
+
+                let verifiedPeer = DiscoveredPeer(
+                    deviceId: actualId,
+                    deviceIdHex: actualId.hexString,
+                    deviceName: peer.deviceName,
+                    deviceModel: peer.deviceModel,
+                    osType: peer.osType,
+                    host: peer.host,
+                    quicPort: peer.quicPort,
+                    tcpPort: peer.tcpPort,
+                    maxStreams: ackHello.maxParallelStreams,
+                    maxChunkSize: ackHello.preferredChunkSize,
+                    trusted: await MainActor.run { self.trustedDeviceIdsHex.contains(actualId.hexString) },
+                    signalQuality: 100,
+                    transportLabel: transportLabel,
+                    lastSeenMs: Self.nowMs(),
+                    isVerified: true
+                )
+
+                await MainActor.run {
+                    self.wireless.promoteVerifiedPeer(verifiedPeer, replacingSyntheticId: peer.id)
+                    self.isConnecting = false
+                    self.connectedPeer = ConnectedPeerSession(peer: verifiedPeer, sasCode: sasCode, transportLabel: transportLabel)
+                    self.statusBanner = "Connected to \(verifiedPeer.deviceName) • Code \(sasCode)"
+                }
+
+                while !Task.isCancelled {
+                    try await Task.sleep(nanoseconds: 12_000_000_000)
+                    if Task.isCancelled { break }
+                    let kaNonce = Data((0..<8).map { _ in UInt8.random(in: 0...255) })
+                    try await Self.sendFrame(conn, frame: self.makeFrame(.ping, flags: XspConstants.flagAckRequested, receiverId: actualId, payload: kaNonce))
+                    let kaPong = try await Self.readFrame(conn)
+                    guard kaPong.header.msgType == .pong, kaPong.payload == kaNonce else { break }
+                }
+            } catch {
+                await MainActor.run {
+                    self.isConnecting = false
+                    if !Task.isCancelled {
+                        self.connectedPeer = nil
+                        self.statusBanner = "Connection ended: \(error.localizedDescription)"
+                    }
+                }
+            }
+        }
+    }
+
+    public func disconnectPeer() {
+        activeConnTask?.cancel()
+        activeConnTask = nil
+        activeConnection?.cancel()
+        activeConnection = nil
+        isConnecting = false
+        if connectedPeer != nil {
+            connectedPeer = nil
+            statusBanner = "Disconnected"
+        }
+    }
+
+    public func sendStagedFilesToConnected() {
+        guard let target = connectedPeer?.peer else { return }
+        sendStagedFiles(to: [target])
+    }
+
     public func sendStagedFiles(to peers: [DiscoveredPeer]) {
         guard !peers.isEmpty, !stagedFileURLs.isEmpty else { return }
         let urls = stagedFileURLs
+        stagedFileURLs.removeAll()
         let transferId = Data((0..<16).map { _ in UInt8.random(in: 0...255) })
         let tidHex = transferId.hexString
         let useQuic = preferQuic
         let senderName = deviceName
+        let secId = tlsIdentity
 
         Task.detached { [weak self] in
             guard let self else { return }
@@ -169,7 +316,7 @@ public final class XspTransferEngine: ObservableObject {
                     group.addTask {
                         await self.sendToSinglePeer(
                             peer: peer, transferId: transferId, tidHex: tidHex,
-                            manifest: manifest, senderName: senderName, useQuic: useQuic
+                            manifest: manifest, senderName: senderName, useQuic: useQuic, tlsId: secId
                         )
                     }
                 }
@@ -253,13 +400,14 @@ public final class XspTransferEngine: ObservableObject {
         tidHex: String,
         manifest: [(URL, FileOfferEntry)],
         senderName: String,
-        useQuic: Bool
+        useQuic: Bool,
+        tlsId: sec_identity_t?
     ) async {
         let portVal = (useQuic && peer.quicPort > 0) ? peer.quicPort : peer.tcpPort
         let actuallyQuic = useQuic && peer.quicPort > 0
         guard let port = NWEndpoint.Port(rawValue: portVal) else { return }
 
-        let params = Self.makeTlsParameters(identity: tlsIdentity, useQuic: actuallyQuic)
+        let params = Self.makeTlsParameters(identity: tlsId, useQuic: actuallyQuic)
         let conn = NWConnection(host: NWEndpoint.Host(peer.host), port: port, using: params)
         conn.start(queue: .global(qos: .userInitiated))
         defer { conn.cancel() }
@@ -357,7 +505,7 @@ public final class XspTransferEngine: ObservableObject {
                     let speed = Double(sentSnapshot) / elapsed
                     let eta = speed > 1 ? Double(totalBytes &- sentSnapshot) / speed : nil
                     await MainActor.run {
-                        self.activeTransfers["\(tidHex):\(peer.deviceIdHex)"] = TransferProgressItem(
+                        self.upsertProgressItem(TransferProgressItem(
                             id: "\(tidHex):\(peer.deviceIdHex)",
                             transferIdHex: tidHex,
                             peerName: peer.deviceName,
@@ -367,7 +515,7 @@ public final class XspTransferEngine: ObservableObject {
                             speedBytesPerSec: speed,
                             etaSeconds: eta,
                             state: "Sending"
-                        )
+                        ))
                     }
                 }
 
@@ -383,9 +531,9 @@ public final class XspTransferEngine: ObservableObject {
             var donePayload = transferId.prefix(16).padded(to: 16)
             donePayload.append(0)
             try await Self.sendFrame(conn, frame: makeFrame(.transferComplete, receiverId: peer.deviceId, payload: donePayload))
-            await recordOutcome(tidHex: tidHex, peerName: peer.deviceName, direction: "Sent", fileCount: manifest.count, totalBytes: totalBytes, status: "Verified (SHA-256)")
+            await recordOutcome(tidHex: tidHex, peerIdHex: peer.deviceIdHex, peerName: peer.deviceName, direction: "Sent", fileCount: manifest.count, totalBytes: totalBytes, status: "Verified (SHA-256)")
         } catch {
-            await recordOutcome(tidHex: tidHex, peerName: peer.deviceName, direction: "Sent", fileCount: manifest.count, totalBytes: 0, status: "Failed: \(error.localizedDescription)")
+            await recordOutcome(tidHex: tidHex, peerIdHex: peer.deviceIdHex, peerName: peer.deviceName, direction: "Sent", fileCount: manifest.count, totalBytes: 0, status: "Failed: \(error.localizedDescription)")
         }
     }
 
@@ -419,12 +567,77 @@ public final class XspTransferEngine: ObservableObject {
                 nonce32: nonce, x25519Ephemeral32: x25519.publicKey.rawRepresentation,
                 ed25519Pubkey32: identity.publicKey32, signature64: sig
             )
+            let shared = try x25519.sharedSecretFromKeyAgreement(with: Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerHello.x25519Ephemeral32))
+            let sasCode = shared.withUnsafeBytes { rawBuf in
+                XspSasPairing.deriveSasCode(
+                    sharedSecret: Data(rawBuf),
+                    initiatorNonce: peerHello.nonce32,
+                    responderNonce: nonce,
+                    initiatorId: peerId,
+                    responderId: identity.deviceId
+                )
+            }
             try await Self.sendFrame(conn, frame: makeFrame(.helloAck, receiverId: peerId, payload: XspCodec.encodeHello(ackHello)))
 
-            let offerFrame = try await Self.readFrame(conn)
-            guard offerFrame.header.msgType == .transferOffer else { return }
-            try await replay.validateAndRecord(messageId: offerFrame.header.messageId, timestampMs: offerFrame.header.timestampMs, nowMs: Self.nowMs())
-            let offer = try XspCodec.decodeTransferOffer(offerFrame.payload)
+            var offerOpt: TransferOfferPayload?
+            var wasPingSession = false
+            while true {
+                let nextFrame: XspFrame
+                do {
+                    nextFrame = try await Self.readFrame(conn)
+                } catch {
+                    if wasPingSession {
+                        await MainActor.run {
+                            if self.connectedPeer?.peer.deviceIdHex == peerIdHex {
+                                self.connectedPeer = nil
+                                self.statusBanner = "Peer disconnected"
+                            }
+                        }
+                        return
+                    }
+                    throw error
+                }
+                try await replay.validateAndRecord(messageId: nextFrame.header.messageId, timestampMs: nextFrame.header.timestampMs, nowMs: Self.nowMs())
+                if nextFrame.header.msgType == .ping {
+                    try await Self.sendFrame(conn, frame: makeFrame(.pong, receiverId: peerId, payload: nextFrame.payload))
+                    if !wasPingSession && peerId != identity.deviceId {
+                        wasPingSession = true
+                        var remoteHost = "LAN"
+                        if let rep = conn.currentPath?.remoteEndpoint, case let .hostPort(h, _) = rep {
+                            remoteHost = "\(h)".components(separatedBy: "%").first ?? "\(h)"
+                        }
+                        let maxStreams = peerHello.maxParallelStreams
+                        let maxChunk = peerHello.preferredChunkSize
+                        let fallbackHost = remoteHost
+                        let nowTime = Self.nowMs()
+                        await MainActor.run {
+                            let trusted = self.trustedDeviceIdsHex.contains(peerIdHex)
+                            let existing = self.wireless.peers.first(where: { $0.deviceIdHex == peerIdHex })
+                            let promoted = existing ?? DiscoveredPeer(
+                                deviceId: peerId, deviceIdHex: peerIdHex,
+                                deviceName: "Peer (\(fallbackHost))", deviceModel: "XShare",
+                                osType: .unknown, host: fallbackHost,
+                                quicPort: XspConstants.quicPort, tcpPort: XspConstants.tcpPort,
+                                maxStreams: maxStreams, maxChunkSize: maxChunk,
+                                trusted: trusted, signalQuality: 95, transportLabel: "QUIC / TLS 1.3",
+                                lastSeenMs: nowTime, isVerified: true
+                            )
+                            self.wireless.promoteVerifiedPeer(promoted)
+                            if self.connectedPeer == nil {
+                                self.connectedPeer = ConnectedPeerSession(peer: promoted, sasCode: sasCode, transportLabel: promoted.transportLabel)
+                                self.statusBanner = "Connected to \(promoted.deviceName) • Code \(sasCode)"
+                            }
+                        }
+                    }
+                    continue
+                }
+                if nextFrame.header.msgType == .transferOffer {
+                    offerOpt = try XspCodec.decodeTransferOffer(nextFrame.payload)
+                    break
+                }
+                return
+            }
+            guard let offer = offerOpt else { return }
 
             var destMap: [UInt32: (FileOfferEntry, URL)] = [:]
             for f in offer.files {
@@ -521,12 +734,12 @@ public final class XspTransferEngine: ObservableObject {
                         let eta = speed > 1 ? Double(offer.totalBytes &- receivedSnapshot) / speed : nil
                         let fname = destMap[chunk.fileId]?.0.relativePath ?? "file"
                         await MainActor.run {
-                            self.activeTransfers["\(tidHex):\(peerIdHex)"] = TransferProgressItem(
+                            self.upsertProgressItem(TransferProgressItem(
                                 id: "\(tidHex):\(peerIdHex)", transferIdHex: tidHex,
                                 peerName: offer.senderName, fileName: fname,
                                 bytesTransferred: receivedSnapshot, totalBytes: offer.totalBytes,
                                 speedBytesPerSec: speed, etaSeconds: eta, state: "Receiving"
-                            )
+                            ))
                         }
                         ackStatus = .accepted
                     }
@@ -561,7 +774,7 @@ public final class XspTransferEngine: ObservableObject {
                     try await Self.sendFrame(conn, frame: makeFrame(.fileVerified, receiverId: peerId, payload: ver))
 
                 case .transferComplete:
-                    await recordOutcome(tidHex: tidHex, peerName: offer.senderName, direction: "Received", fileCount: Int(offer.totalFiles), totalBytes: offer.totalBytes, status: "Verified (SHA-256)")
+                    await recordOutcome(tidHex: tidHex, peerIdHex: peerIdHex, peerName: offer.senderName, direction: "Received", fileCount: Int(offer.totalFiles), totalBytes: offer.totalBytes, status: "Verified (SHA-256)")
                     return
 
                 case .transferCancel:
@@ -598,8 +811,32 @@ public final class XspTransferEngine: ObservableObject {
         await MainActor.run { cancelledTransfers.contains(tid) }
     }
 
-    private func recordOutcome(tidHex: String, peerName: String, direction: String, fileCount: Int, totalBytes: UInt64, status: String) async {
+    private func upsertProgressItem(_ item: TransferProgressItem) {
+        if !activeTransfers.isEmpty &&
+            activeTransfers[item.id] == nil &&
+            activeTransfers.values.allSatisfy({ $0.state == "Completed" || $0.state.hasPrefix("Failed") || $0.state.hasPrefix("Rejected") }) {
+            activeTransfers.removeAll()
+        }
+        activeTransfers[item.id] = item
+    }
+
+    private func recordOutcome(tidHex: String, peerIdHex: String, peerName: String, direction: String, fileCount: Int, totalBytes: UInt64, status: String) async {
         await MainActor.run {
+            let key = "\(tidHex):\(peerIdHex)"
+            if let existing = self.activeTransfers[key] {
+                let doneState = status.contains("Verified") ? "Completed" : status
+                self.activeTransfers[key] = TransferProgressItem(
+                    id: existing.id,
+                    transferIdHex: existing.transferIdHex,
+                    peerName: existing.peerName,
+                    fileName: existing.fileName,
+                    bytesTransferred: doneState == "Completed" ? existing.totalBytes : existing.bytesTransferred,
+                    totalBytes: existing.totalBytes,
+                    speedBytesPerSec: 0,
+                    etaSeconds: 0,
+                    state: doneState
+                )
+            }
             self.statusBanner = "\(direction) \(fileCount) file(s) • \(status)"
             self.history.insert(TransferHistoryRecord(
                 id: UUID().uuidString,
@@ -687,6 +924,34 @@ public final class XspTransferEngine: ObservableObject {
             fired = true
             return true
         }
+    }
+
+    nonisolated private static func connectBest(
+        host: String,
+        quicPort: UInt16,
+        tcpPort: UInt16,
+        preferQuic: Bool,
+        tlsId: sec_identity_t?
+    ) async throws -> (NWConnection, String) {
+        if preferQuic && quicPort > 0, let port = NWEndpoint.Port(rawValue: quicPort) {
+            let params = makeTlsParameters(identity: tlsId, useQuic: true)
+            let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
+            conn.start(queue: .global(qos: .userInitiated))
+            do {
+                try await waitReady(conn)
+                return (conn, "QUIC TLS 1.3")
+            } catch {
+                conn.cancel()
+            }
+        }
+        guard tcpPort > 0, let tPort = NWEndpoint.Port(rawValue: tcpPort) else {
+            throw XspProtocolError.malformedFrame("No reachable peer port")
+        }
+        let params = makeTlsParameters(identity: tlsId, useQuic: false)
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: tPort, using: params)
+        conn.start(queue: .global(qos: .userInitiated))
+        try await waitReady(conn)
+        return (conn, "TCP TLS 1.3")
     }
 
     nonisolated private static func waitReady(_ conn: NWConnection) async throws {

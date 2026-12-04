@@ -2,7 +2,6 @@ package com.xshare.app.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -21,10 +20,8 @@ import androidx.compose.ui.unit.dp
 import com.xshare.app.ui.theme.*
 
 enum class XShareTab(val label: String) {
-    Home("Home"),
-    Discover("Discover"),
-    Send("Send"),
-    Transfers("Transfers"),
+    Connect("Connect"),
+    Share("Share"),
     History("History"),
     Settings("Settings")
 }
@@ -33,17 +30,28 @@ enum class XShareTab(val label: String) {
 fun XShareAppShell(
     state: XShareUiState,
     onRefreshDiscovery: () -> Unit,
-    onAddManualPeer: (String) -> Unit,
+    onConnectPeer: (String) -> Unit,
+    onDisconnectPeer: () -> Unit,
+    onConnectManualIp: (String) -> Unit,
     onPickFiles: () -> Unit,
     onPickFolder: () -> Unit,
-    onTogglePeer: (String) -> Unit,
+    onClearStaged: () -> Unit,
     onSendNow: () -> Unit,
     onRespondOffer: (Boolean) -> Unit,
     onUpdateDeviceName: (String) -> Unit,
     onToggleDiscoverable: (Boolean) -> Unit,
     onToggleAutoAccept: (Boolean) -> Unit
 ) {
-    var activeTab by remember { mutableStateOf(XShareTab.Home) }
+    var activeTab by remember { mutableStateOf(XShareTab.Connect) }
+    var lastConnectedId by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(state.connectedPeer?.deviceIdHex) {
+        val currentId = state.connectedPeer?.deviceIdHex
+        if (currentId != null && currentId != lastConnectedId) {
+            activeTab = XShareTab.Share
+        }
+        lastConnectedId = currentId
+    }
 
     Scaffold(
         containerColor = XShareBg,
@@ -56,10 +64,8 @@ fun XShareAppShell(
                         label = { Text(tab.label, maxLines = 1) },
                         icon = {
                             val icon = when (tab) {
-                                XShareTab.Home -> Icons.Default.Home
-                                XShareTab.Discover -> Icons.Default.Radar
-                                XShareTab.Send -> Icons.AutoMirrored.Filled.Send
-                                XShareTab.Transfers -> Icons.Default.SwapVert
+                                XShareTab.Connect -> Icons.Default.Radar
+                                XShareTab.Share -> Icons.AutoMirrored.Filled.Send
                                 XShareTab.History -> Icons.Default.History
                                 XShareTab.Settings -> Icons.Default.Settings
                             }
@@ -70,25 +76,38 @@ fun XShareAppShell(
             }
         }
     ) { padding ->
-        Box(modifier = Modifier.fillMaxSize().padding(padding).padding(16.dp)) {
-            when (activeTab) {
-                XShareTab.Home -> HomeDashboardScreen(
-                    state = state,
-                    onSendClick = { activeTab = XShareTab.Send },
-                    onReceiveClick = { activeTab = XShareTab.Discover },
-                    onAddManualPeer = onAddManualPeer,
-                    onTogglePeer = onTogglePeer
-                )
-                XShareTab.Discover -> DiscoveryScreen(state, onRefreshDiscovery, onAddManualPeer, onTogglePeer)
-                XShareTab.Send -> SendFilesScreen(state, onPickFiles, onPickFolder, onTogglePeer, onSendNow)
-                XShareTab.Transfers -> TransferDashboardScreen(state)
-                XShareTab.History -> TransferHistoryScreen(state)
-                XShareTab.Settings -> SettingsScreen(state, onUpdateDeviceName, onToggleDiscoverable, onToggleAutoAccept)
+        Column(modifier = Modifier.fillMaxSize().padding(padding).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            ConnectionStatusBanner(
+                state = state,
+                onDisconnect = onDisconnectPeer,
+                onGoToShare = { activeTab = XShareTab.Share }
+            )
+
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                when (activeTab) {
+                    XShareTab.Connect -> ConnectDeviceScreen(
+                        state = state,
+                        onRefresh = onRefreshDiscovery,
+                        onConnectPeer = onConnectPeer,
+                        onDisconnectPeer = onDisconnectPeer,
+                        onConnectManualIp = onConnectManualIp,
+                        onGoToShare = { activeTab = XShareTab.Share }
+                    )
+                    XShareTab.Share -> ShareWorkspaceScreen(
+                        state = state,
+                        onPickFiles = onPickFiles,
+                        onPickFolder = onPickFolder,
+                        onClearStaged = onClearStaged,
+                        onSendNow = onSendNow,
+                        onGoToConnect = { activeTab = XShareTab.Connect }
+                    )
+                    XShareTab.History -> TransferHistoryScreen(state)
+                    XShareTab.Settings -> SettingsScreen(state, onUpdateDeviceName, onToggleDiscoverable, onToggleAutoAccept)
+                }
             }
         }
     }
 
-    // Receive Files Confirmation Modal (Screen 4: explicit user approval required)
     state.pendingOffer?.let { offer ->
         AlertDialog(
             onDismissRequest = { onRespondOffer(false) },
@@ -115,164 +134,233 @@ fun XShareAppShell(
 }
 
 @Composable
-private fun HomeDashboardScreen(
+private fun ConnectionStatusBanner(
     state: XShareUiState,
-    onSendClick: () -> Unit,
-    onReceiveClick: () -> Unit,
-    onAddManualPeer: (String) -> Unit,
-    onTogglePeer: (String) -> Unit
+    onDisconnect: () -> Unit,
+    onGoToShare: () -> Unit
+) {
+    val conn = state.connectedPeer
+    val bgColor = if (conn != null) Color(0xFF0E2E26) else XShareSurface
+    val borderColor = if (conn != null) XShareGreen else XShareSurfaceAlt
+    Card(
+        colors = CardDefaults.cardColors(containerColor = bgColor),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth().border(1.5.dp, borderColor, RoundedCornerShape(16.dp))
+    ) {
+        Row(
+            modifier = Modifier.padding(14.dp).fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                if (conn != null) {
+                    Text("● Connected: ${conn.name}", fontWeight = FontWeight.Bold, color = Color(0xFFECFDF5))
+                    Text("${conn.transportLabel} • Code ${conn.sasCode}", style = MaterialTheme.typography.labelMedium, color = Color(0xFFA7F3D0))
+                } else {
+                    Text(
+                        if (state.isConnecting) "Connecting..." else "Step 1: Connect a Device",
+                        fontWeight = FontWeight.Bold,
+                        color = XShareTextPrimary
+                    )
+                    Text("My IP: ${state.localIp} (Hidden from list)", style = MaterialTheme.typography.labelSmall, color = XShareTextMuted)
+                }
+            }
+            if (conn != null) {
+                TextButton(onClick = onGoToShare) { Text("Share") }
+                OutlinedButton(onClick = onDisconnect, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)) {
+                    Text("Disconnect", color = XShareRed)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConnectDeviceScreen(
+    state: XShareUiState,
+    onRefresh: () -> Unit,
+    onConnectPeer: (String) -> Unit,
+    onDisconnectPeer: () -> Unit,
+    onConnectManualIp: (String) -> Unit,
+    onGoToShare: () -> Unit
 ) {
     var manualIp by remember { mutableStateOf("") }
-    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxSize()) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(24.dp))
+                .clip(RoundedCornerShape(20.dp))
                 .background(XShareAccentGradient)
-                .padding(20.dp)
+                .padding(16.dp)
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("XShare", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold, color = Color.White)
-                Text(state.statusBanner, color = Color.White.copy(alpha = 0.88f))
-                Text(
-                    "My IP: ${state.localIp} • BLE: ${if (state.bleAvailable) "On" else "Off"} • Wi-Fi Direct: ${if (state.wifiDirectAvailable) "Ready" else "LAN"}",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = Color.White.copy(alpha = 0.78f)
-                )
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Your Device: ${state.deviceName}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = Color.White)
+                    Text("IP: ${state.localIp} • BLE: ${if (state.bleAvailable) "Active" else "Off"}", style = MaterialTheme.typography.labelMedium, color = Color.White.copy(alpha = 0.85f))
+                }
+                IconButton(onClick = onRefresh) {
+                    Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = Color.White)
+                }
             }
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+        state.connectedPeer?.let { conn ->
             Button(
-                onClick = onSendClick,
-                modifier = Modifier.weight(1f).height(54.dp),
-                shape = RoundedCornerShape(16.dp)
+                onClick = onGoToShare,
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = XShareGreen)
             ) {
-                Icon(Icons.Default.Upload, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text("Send Files")
-            }
-            OutlinedButton(
-                onClick = onReceiveClick,
-                modifier = Modifier.weight(1f).height(54.dp),
-                shape = RoundedCornerShape(16.dp)
-            ) {
-                Icon(Icons.Default.Download, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text("Receive")
+                Text("2. Share Files with ${conn.name} →", color = Color.White, fontWeight = FontWeight.SemiBold)
             }
         }
 
         Text("Nearby Devices (${state.peers.size})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+
         if (state.peers.isEmpty()) {
-            Card(colors = CardDefaults.cardColors(containerColor = XShareSurface), shape = RoundedCornerShape(18.dp)) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        "Searching via BLE & Wi-Fi. If your router blocks broadcast, enter your PC's IP shown in XShare Windows:",
-                        color = XShareTextMuted
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(
-                            value = manualIp,
-                            onValueChange = { manualIp = it },
-                            label = { Text("Peer IP (e.g. 192.168.1.9)") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Button(onClick = { if (manualIp.isNotBlank()) { onAddManualPeer(manualIp); manualIp = "" } }) {
-                            Text("Add")
-                        }
-                    }
-                }
+            Card(colors = CardDefaults.cardColors(containerColor = XShareSurface), shape = RoundedCornerShape(16.dp)) {
+                Text(
+                    "Searching for other XShare devices over Wi-Fi & BLE (your own device is automatically excluded). If your router blocks discovery, enter the peer IP below:",
+                    color = XShareTextMuted,
+                    modifier = Modifier.padding(14.dp)
+                )
             }
         } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 items(state.peers, key = { it.deviceIdHex }) { peer ->
-                    PeerCard(peer, peer.deviceIdHex in state.selectedPeerIds) { onTogglePeer(peer.deviceIdHex) }
+                    val isConnected = state.connectedPeer?.deviceIdHex == peer.deviceIdHex
+                    PeerConnectCard(
+                        peer = peer,
+                        isConnected = isConnected,
+                        isBusy = state.isConnecting,
+                        onConnect = { onConnectPeer(peer.deviceIdHex) },
+                        onDisconnect = onDisconnectPeer
+                    )
                 }
             }
         }
-    }
-}
 
-@Composable
-private fun DiscoveryScreen(
-    state: XShareUiState,
-    onRefresh: () -> Unit,
-    onAddManualPeer: (String) -> Unit,
-    onTogglePeer: (String) -> Unit
-) {
-    var manualIp by remember { mutableStateOf("") }
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("Device Discovery", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-            IconButton(onClick = onRefresh) { Icon(Icons.Default.Refresh, contentDescription = "Refresh") }
-        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
                 value = manualIp,
                 onValueChange = { manualIp = it },
-                label = { Text("Direct Peer IP (e.g. 192.168.1.9)") },
+                label = { Text("Connect by IP (e.g. 192.168.1.25)") },
                 singleLine = true,
                 modifier = Modifier.weight(1f)
             )
-            Button(onClick = { if (manualIp.isNotBlank()) { onAddManualPeer(manualIp); manualIp = "" } }) {
-                Text("Add")
-            }
-        }
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(state.peers, key = { it.deviceIdHex }) { peer ->
-                PeerCard(peer, peer.deviceIdHex in state.selectedPeerIds) { onTogglePeer(peer.deviceIdHex) }
+            Button(
+                onClick = { if (manualIp.isNotBlank()) { onConnectManualIp(manualIp); manualIp = "" } },
+                enabled = !state.isConnecting && manualIp.isNotBlank()
+            ) {
+                Text("Connect")
             }
         }
     }
 }
 
 @Composable
-private fun SendFilesScreen(
+private fun ShareWorkspaceScreen(
     state: XShareUiState,
     onPickFiles: () -> Unit,
     onPickFolder: () -> Unit,
-    onTogglePeer: (String) -> Unit,
-    onSendNow: () -> Unit
+    onClearStaged: () -> Unit,
+    onSendNow: () -> Unit,
+    onGoToConnect: () -> Unit
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("Send Files & Folders", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-            Button(onClick = onPickFiles, modifier = Modifier.weight(1f)) { Text("Pick Files") }
-            OutlinedButton(onClick = onPickFolder, modifier = Modifier.weight(1f)) { Text("Pick Folder") }
-        }
-        Text("Selected items: ${state.stagedPaths.size}", color = XShareTextMuted)
-        Text("Select Recipients (${state.selectedPeerIds.size})", fontWeight = FontWeight.SemiBold)
-        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(state.peers, key = { it.deviceIdHex }) { peer ->
-                PeerCard(peer, peer.deviceIdHex in state.selectedPeerIds) { onTogglePeer(peer.deviceIdHex) }
+    val conn = state.connectedPeer
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxSize()) {
+        if (conn == null) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = XShareSurfaceAlt),
+                shape = RoundedCornerShape(18.dp)
+            ) {
+                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("No Device Connected", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text("Connect to one device in Step 1 first so all transfers go over a verified static connection.", color = XShareTextMuted)
+                    Button(onClick = onGoToConnect, shape = RoundedCornerShape(12.dp)) {
+                        Text("← Go to Connect Device")
+                    }
+                }
+            }
+        } else {
+            Card(colors = CardDefaults.cardColors(containerColor = XShareSurface), shape = RoundedCornerShape(18.dp)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Send to ${conn.name}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(onClick = onPickFiles, modifier = Modifier.weight(1f)) { Text("Pick Files") }
+                        OutlinedButton(onClick = onPickFolder, modifier = Modifier.weight(1f)) { Text("Pick Folder") }
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Staged items: ${state.stagedPaths.size}", color = XShareCyan)
+                        if (state.stagedPaths.isNotEmpty()) {
+                            TextButton(onClick = onClearStaged) { Text("Clear") }
+                        }
+                    }
+                    Button(
+                        onClick = onSendNow,
+                        enabled = state.stagedPaths.isNotEmpty(),
+                        modifier = Modifier.fillMaxWidth().height(50.dp),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Text("Send ${state.stagedPaths.size} Item(s) to ${conn.name}")
+                    }
+                }
             }
         }
-        Button(
-            onClick = onSendNow,
-            enabled = state.stagedPaths.isNotEmpty() && state.selectedPeerIds.isNotEmpty(),
-            modifier = Modifier.fillMaxWidth().height(54.dp),
-            shape = RoundedCornerShape(16.dp)
-        ) {
-            Text("Send to ${state.selectedPeerIds.size} Device(s)")
-        }
-    }
-}
 
-@Composable
-private fun TransferDashboardScreen(state: XShareUiState) {
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("Transfer Dashboard", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(state.activeTransfers.values.toList(), key = { "${it.transferIdHex}:${it.peerIdHex}" }) { item ->
-                val pct = if (item.totalBytes > 0) (item.bytesTransferred.toFloat() / item.totalBytes).coerceIn(0f, 1f) else 0f
-                Card(colors = CardDefaults.cardColors(containerColor = XShareSurface), shape = RoundedCornerShape(18.dp)) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        val transfersList = state.activeTransfers.values.toList()
+        if (transfersList.isNotEmpty()) {
+            val totalAllBytes = transfersList.sumOf { it.totalBytes }
+            val doneAllBytes = transfersList.sumOf { minOf(it.bytesTransferred, it.totalBytes) }
+            val activeSpeed = transfersList.filter { it.state != "Completed" && !it.state.startsWith("Failed") }.sumOf { it.speedBps }
+            val allCompleted = transfersList.all { it.state == "Completed" }
+            val rawMasterPct = if (totalAllBytes > 0) (doneAllBytes.toFloat() / totalAllBytes).coerceIn(0f, 1f) else 0f
+            val masterPct = if (allCompleted) 1f else rawMasterPct.coerceAtMost(0.99f)
+
+            Card(
+                colors = CardDefaults.cardColors(containerColor = if (allCompleted) Color(0xFF0E2E26) else XShareSurfaceAlt),
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.fillMaxWidth().border(
+                    1.5.dp,
+                    if (allCompleted) XShareGreen else XShareBlue,
+                    RoundedCornerShape(18.dp)
+                )
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        if (transfersList.size > 1) "Master Progress (${transfersList.size} transfers at once)" else "Master Progress",
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                    LinearProgressIndicator(progress = { masterPct }, modifier = Modifier.fillMaxWidth().height(10.dp))
+                    Text(
+                        when {
+                            allCompleted -> "Completed • ${formatBytes(totalAllBytes)} (SHA-256 Verified)"
+                            rawMasterPct >= 0.99f && doneAllBytes >= totalAllBytes && totalAllBytes > 0 ->
+                                "Verifying SHA-256... (99%)"
+                            else ->
+                                "${(masterPct * 100).toInt()}% • ${formatBytes(doneAllBytes)} / ${formatBytes(totalAllBytes)} • ${formatBytes(activeSpeed)}/s"
+                        },
+                        color = if (allCompleted) Color(0xFFA7F3D0) else XShareCyan
+                    )
+                }
+            }
+        } else {
+            Text("Live Transfers", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        }
+
+        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(transfersList, key = { "${it.transferIdHex}:${it.peerIdHex}" }) { item ->
+                val rawPct = if (item.totalBytes > 0) (item.bytesTransferred.toFloat() / item.totalBytes).coerceIn(0f, 1f) else 0f
+                val pct = if (item.state == "Completed") 1f else rawPct.coerceAtMost(0.99f)
+                Card(colors = CardDefaults.cardColors(containerColor = XShareSurface), shape = RoundedCornerShape(14.dp)) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(item.fileName, fontWeight = FontWeight.SemiBold)
                         LinearProgressIndicator(progress = { pct }, modifier = Modifier.fillMaxWidth())
                         Text(
-                            "${formatBytes(item.bytesTransferred)} / ${formatBytes(item.totalBytes)} • ${formatBytes(item.speedBps)}/s • ${item.state}",
+                            if (item.state == "Completed") "Completed (${formatBytes(item.totalBytes)})"
+                            else "${(pct * 100).toInt()}% • ${formatBytes(item.bytesTransferred)} / ${formatBytes(item.totalBytes)} • ${item.state}",
+                            style = MaterialTheme.typography.labelMedium,
                             color = XShareTextMuted
                         )
                     }
@@ -329,14 +417,24 @@ private fun SettingsScreen(
 }
 
 @Composable
-private fun PeerCard(peer: PeerUiModel, selected: Boolean, onClick: () -> Unit) {
-    val borderColor = if (selected) XShareBlue else Color.Transparent
+private fun PeerConnectCard(
+    peer: PeerUiModel,
+    isConnected: Boolean,
+    isBusy: Boolean,
+    onConnect: () -> Unit,
+    onDisconnect: () -> Unit
+) {
+    val borderColor = if (isConnected) XShareGreen else Color.Transparent
     Card(
         colors = CardDefaults.cardColors(containerColor = XShareSurface),
-        shape = RoundedCornerShape(18.dp),
-        modifier = Modifier.fillMaxWidth().border(2.dp, borderColor, RoundedCornerShape(18.dp)).clickable(onClick = onClick)
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth().border(1.5.dp, borderColor, RoundedCornerShape(16.dp))
     ) {
-        Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(
+            modifier = Modifier.padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
             Icon(
                 when (peer.osType) {
                     2 -> Icons.Default.Computer
@@ -345,14 +443,28 @@ private fun PeerCard(peer: PeerUiModel, selected: Boolean, onClick: () -> Unit) 
                     else -> Icons.Default.Smartphone
                 },
                 contentDescription = null,
-                tint = XShareCyan
+                tint = if (isConnected) XShareGreen else XShareCyan
             )
             Column(modifier = Modifier.weight(1f)) {
                 Text(peer.name, fontWeight = FontWeight.SemiBold)
-                Text("${peer.transportLabel} • Signal ${peer.signalQuality}%", style = MaterialTheme.typography.labelMedium, color = XShareTextMuted)
+                Text(
+                    if (peer.endpointSummary.isNotEmpty()) "${peer.endpointSummary} • ${peer.transportLabel}" else peer.transportLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = XShareTextMuted
+                )
             }
-            if (selected) {
-                Icon(Icons.Default.CheckCircle, contentDescription = "Selected", tint = XShareBlue)
+            if (isConnected) {
+                OutlinedButton(onClick = onDisconnect, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
+                    Text("Connected", color = XShareGreen)
+                }
+            } else {
+                Button(
+                    onClick = onConnect,
+                    enabled = !isBusy,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                ) {
+                    Text("Connect")
+                }
             }
         }
     }

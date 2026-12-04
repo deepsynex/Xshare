@@ -24,6 +24,7 @@ public struct DiscoveredPeer: Identifiable, Equatable, Sendable {
     public var signalQuality: Int
     public var transportLabel: String
     public var lastSeenMs: UInt64
+    public var isVerified: Bool = false
 }
 
 /// Coordinates iOS Bonjour (`_xshare._tcp`), BSD UDP multicast/subnet-broadcast XSP discovery (`48554`),
@@ -107,14 +108,39 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
         peripheral?.stopAdvertising()
     }
 
-    public func injectDirectPeer(host: String, quicPort: UInt16 = XspConstants.quicPort, tcpPort: UInt16 = XspConstants.tcpPort, name: String? = nil) {
+    public func isSelfPeer(deviceId: Data, deviceIdHex: String, host: String, quicPort: UInt16 = 0, tcpPort: UInt16 = 0) -> Bool {
+        if deviceId == identity.deviceId || deviceIdHex.lowercased() == identity.deviceIdHex.lowercased() {
+            return true
+        }
+        if deviceIdHex.count >= 16 && identity.deviceIdHex.lowercased().hasPrefix(String(deviceIdHex.prefix(16)).lowercased()) {
+            return true
+        }
+        let cleanHost = host.components(separatedBy: "%").first ?? host
+        let localIps = Self.allLocalAddresses()
+        let isLocalHost = localIps.contains(cleanHost) || cleanHost == "127.0.0.1" || cleanHost == "::1" || cleanHost == "localhost"
+        let isOwnPort = (quicPort > 0 && quicPort == quicPortProvider()) || (tcpPort > 0 && tcpPort == tcpPortProvider()) || (quicPort == 0 && tcpPort == 0)
+        return isLocalHost && isOwnPort
+    }
+
+    @discardableResult
+    public func injectDirectPeer(host: String, quicPort: UInt16 = XspConstants.quicPort, tcpPort: UInt16 = XspConstants.tcpPort, name: String? = nil) -> DiscoveredPeer? {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return nil }
+        let localIps = Self.allLocalAddresses()
+        if localIps.contains(trimmed) || trimmed == "127.0.0.1" || trimmed == "::1" || trimmed == "localhost" {
+            DispatchQueue.main.async {
+                self.hotspotNotice = "Skipped own device IP (\(trimmed))."
+            }
+            return nil
+        }
+        if let existingVerified = peers.first(where: { $0.isVerified && $0.host == trimmed }) {
+            return existingVerified
+        }
         let synthId = Data(trimmed.utf8).padded(to: 16)
         let peer = DiscoveredPeer(
             deviceId: synthId,
             deviceIdHex: synthId.hexString,
-            deviceName: name ?? "Peer (\(trimmed))",
+            deviceName: name ?? "Device (\(trimmed))",
             deviceModel: "Direct IP",
             osType: .unknown,
             host: trimmed,
@@ -125,9 +151,31 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
             trusted: false,
             signalQuality: 95,
             transportLabel: "Direct Wi-Fi",
-            lastSeenMs: UInt64(Date().timeIntervalSince1970 * 1000)
+            lastSeenMs: UInt64(Date().timeIntervalSince1970 * 1000),
+            isVerified: false
         )
         upsertPeer(peer)
+        return peer
+    }
+
+    public func promoteVerifiedPeer(_ verifiedPeer: DiscoveredPeer, replacingSyntheticId: String? = nil) {
+        if isSelfPeer(deviceId: verifiedPeer.deviceId, deviceIdHex: verifiedPeer.deviceIdHex, host: verifiedPeer.host, quicPort: verifiedPeer.quicPort, tcpPort: verifiedPeer.tcpPort) {
+            return
+        }
+        DispatchQueue.main.async {
+            if let oldId = replacingSyntheticId, oldId != verifiedPeer.id {
+                self.peers.removeAll { $0.id == oldId }
+            }
+            self.peers.removeAll { !$0.isVerified && $0.host == verifiedPeer.host && $0.id != verifiedPeer.id }
+            var merged = verifiedPeer
+            merged.isVerified = true
+            if let idx = self.peers.firstIndex(where: { $0.id == merged.id }) {
+                merged.trusted = self.peers[idx].trusted
+                self.peers[idx] = merged
+            } else {
+                self.peers.insert(merged, at: 0)
+            }
+        }
     }
 
     /// Joins an Android Local-Only Hotspot or Windows Wi-Fi Direct Legacy AP when no router exists.
@@ -152,9 +200,12 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
         params.includePeerToPeer = true
         let br = NWBrowser(for: .bonjour(type: "_xshare._tcp", domain: "local."), using: params)
         br.browseResultsChangedHandler = { [weak self] results, _ in
+            guard let self else { return }
+            let myName = self.deviceNameProvider()
             for res in results {
                 if case let .service(name, _, _, _) = res.endpoint {
-                    self?.resolveBonjourEndpoint(res.endpoint, serviceName: name)
+                    if name == myName { continue }
+                    self.resolveBonjourEndpoint(res.endpoint, serviceName: name)
                 }
             }
         }
@@ -169,7 +220,9 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
                let remote = conn?.currentPath?.remoteEndpoint,
                case let .hostPort(host, port) = remote {
                 let ipStr = "\(host)".components(separatedBy: "%").first ?? "\(host)"
-                self?.injectDirectPeer(host: ipStr, quicPort: port.rawValue, tcpPort: port.rawValue, name: serviceName)
+                if let self, !self.isSelfPeer(deviceId: Data(), deviceIdHex: "", host: ipStr, quicPort: port.rawValue, tcpPort: port.rawValue) {
+                    self.injectDirectPeer(host: ipStr, quicPort: XspConstants.quicPort, tcpPort: port.rawValue, name: serviceName)
+                }
                 conn?.cancel()
             } else if case .failed = state {
                 conn?.cancel()
@@ -255,9 +308,10 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
                         trusted: false,
                         signalQuality: 95,
                         transportLabel: ann.quicPort > 0 ? "Wi-Fi QUIC / TLS" : "Wi-Fi TLS 1.3",
-                        lastSeenMs: UInt64(Date().timeIntervalSince1970 * 1000)
+                        lastSeenMs: UInt64(Date().timeIntervalSince1970 * 1000),
+                        isVerified: true
                     )
-                    self.upsertPeer(peer)
+                    self.promoteVerifiedPeer(peer)
                 } else if frame.header.msgType == .discoveryQuery {
                     self.sendUdpAnnounceOnce()
                 }
@@ -331,6 +385,9 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
         guard ipBytes.contains(where: { $0 != 0 }), port > 0 else { return }
         let ipStr = ipBytes.map(String.init).joined(separator: ".")
         let fullId = prefix.padded(to: 16)
+        if isSelfPeer(deviceId: fullId, deviceIdHex: prefix.hexString, host: ipStr, quicPort: port, tcpPort: XspConstants.tcpPort) {
+            return
+        }
         let peer = DiscoveredPeer(
             deviceId: fullId,
             deviceIdHex: fullId.hexString,
@@ -345,7 +402,8 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
             trusted: false,
             signalQuality: max(10, min(100, 100 + RSSI.intValue)),
             transportLabel: "BLE + Wi-Fi",
-            lastSeenMs: UInt64(Date().timeIntervalSince1970 * 1000)
+            lastSeenMs: UInt64(Date().timeIntervalSince1970 * 1000),
+            isVerified: false
         )
         upsertPeer(peer)
     }
@@ -368,15 +426,48 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
     }
 
     private func upsertPeer(_ incoming: DiscoveredPeer) {
+        if isSelfPeer(deviceId: incoming.deviceId, deviceIdHex: incoming.deviceIdHex, host: incoming.host, quicPort: incoming.quicPort, tcpPort: incoming.tcpPort) {
+            return
+        }
         DispatchQueue.main.async {
+            if !incoming.isVerified, self.peers.contains(where: { $0.isVerified && $0.host == incoming.host }) {
+                return
+            }
             if let idx = self.peers.firstIndex(where: { $0.deviceIdHex == incoming.deviceIdHex || ($0.host == incoming.host && $0.quicPort == incoming.quicPort) }) {
                 var merged = incoming
                 merged.trusted = self.peers[idx].trusted
+                merged.isVerified = self.peers[idx].isVerified || incoming.isVerified
                 self.peers[idx] = merged
             } else {
                 self.peers.insert(incoming, at: 0)
             }
         }
+    }
+
+    private static func allLocalAddresses() -> Set<String> {
+        var ips: Set<String> = ["127.0.0.1", "::1", "localhost"]
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return ips }
+        defer { freeifaddrs(first) }
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = ptr {
+            if let sa = cur.pointee.ifa_addr {
+                let family = Int32(sa.pointee.sa_family)
+                if family == AF_INET {
+                    let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                    ips.insert(String(cString: inet_ntoa(sin.sin_addr)))
+                } else if family == AF_INET6 {
+                    var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    let ok = getnameinfo(sa, socklen_t(sa.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST)
+                    if ok == 0 {
+                        let raw = String(cString: hostBuf).components(separatedBy: "%").first ?? ""
+                        if !raw.isEmpty { ips.insert(raw) }
+                    }
+                }
+            }
+            ptr = cur.pointee.ifa_next
+        }
+        return ips
     }
 
     private func refreshLocalIp() {

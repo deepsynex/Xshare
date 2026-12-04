@@ -30,7 +30,7 @@ impl TcpTlsListener {
     }
 
     pub async fn accept(&self) -> Result<XspConnection, TransportError> {
-        let (stream, _) = self.listener.accept().await?;
+        let (stream, remote) = self.listener.accept().await?;
         stream.set_nodelay(true)?;
         let tls_stream = self.acceptor.accept(stream).await?;
         let (recv, send) = tokio::io::split(tls_stream);
@@ -38,7 +38,7 @@ impl TcpTlsListener {
             send: Box::new(send),
             recv: Box::new(recv),
         };
-        Ok(XspConnection::TcpTls(Arc::new(Mutex::new(Some(bi)))))
+        Ok(XspConnection::TcpTls(Arc::new(Mutex::new(Some(bi))), remote))
     }
 }
 
@@ -57,5 +57,5 @@ pub async fn connect_tcp_tls(addr: SocketAddr) -> Result<XspConnection, Transpor
         send: Box::new(send),
         recv: Box::new(recv),
     };
-    Ok(XspConnection::TcpTls(Arc::new(Mutex::new(Some(bi)))))
+    Ok(XspConnection::TcpTls(Arc::new(Mutex::new(Some(bi))), addr))
 }

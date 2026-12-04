@@ -286,5 +286,87 @@ await RunTestAsync("8. RFC 8032 Ed25519 Official Vector & Signature Verification
     return Task.CompletedTask;
 });
 
+await RunTestAsync("9. RFC 7748 X25519 Key Exchange & Static Single Peer Connect/Disconnect", async () =>
+{
+    // RFC 7748 Section 6.1 official Alice/Bob vector
+    byte[] alicePriv = Convert.FromHexString("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    byte[] aliceExpectedPub = Convert.FromHexString("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+    byte[] bobPriv = Convert.FromHexString("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+    byte[] bobExpectedPub = Convert.FromHexString("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+    byte[] expectedShared = Convert.FromHexString("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+
+    Assert(X25519.DerivePublicKey(alicePriv).SequenceEqual(aliceExpectedPub), "RFC 7748 Alice pubkey mismatch");
+    Assert(X25519.DerivePublicKey(bobPriv).SequenceEqual(bobExpectedPub), "RFC 7748 Bob pubkey mismatch");
+    Assert(X25519.ComputeSharedSecret(alicePriv, bobExpectedPub).SequenceEqual(expectedShared), "RFC 7748 shared secret A->B mismatch");
+    Assert(X25519.ComputeSharedSecret(bobPriv, aliceExpectedPub).SequenceEqual(expectedShared), "RFC 7748 shared secret B->A mismatch");
+
+    string work = Path.Combine(Path.GetTempPath(), $"xshare_conn_{Guid.NewGuid():N}");
+    Directory.CreateDirectory(work);
+    await using var peerB = new XspTransferEngine(DeviceIdentity.LoadOrCreate(Path.Combine(work, "b")), "PeerB", Path.Combine(work, "dl_b"));
+    await peerB.StartAsync(0, 0, 0);
+    await using var peerC = new XspTransferEngine(DeviceIdentity.LoadOrCreate(Path.Combine(work, "c")), "PeerC", Path.Combine(work, "dl_c"));
+    await peerC.StartAsync(0, 0, 0);
+    await using var clientA = new XspTransferEngine(DeviceIdentity.LoadOrCreate(Path.Combine(work, "a")), "ClientA", Path.Combine(work, "dl_a"));
+    await clientA.StartAsync(0, 0, 0);
+
+    var rxPeerEvent = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+    peerB.OnPeerConnected += (_, sas, _) => rxPeerEvent.TrySetResult(sas);
+
+    var synthIdB = new byte[16];
+    RandomNumberGenerator.Fill(synthIdB);
+    var synthPeerB = new DiscoveredPeer(synthIdB, Convert.ToHexStringLower(synthIdB), "PeerB", "PC", OsType.Windows,
+        IPAddress.Loopback, peerB.QuicPort, peerB.TcpPort, 4, 128 * 1024, 0, false);
+
+    var connB = await clientA.ConnectToPeerAsync(synthPeerB);
+    string rxSas = await rxPeerEvent.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    Assert(connB.Peer.DeviceIdHex == peerB.Identity.DeviceIdHex, "Should upgrade synthetic ID to verified cryptographic PeerB ID");
+    Assert(connB.SasCode == rxSas && connB.SasCode.Length == 6, $"SAS mismatch client={connB.SasCode} server={rxSas}");
+    Assert(clientA.ConnectedPeer?.Peer.DeviceIdHex == peerB.Identity.DeviceIdHex, "ConnectedPeer should be pinned to PeerB");
+
+    // Connecting to PeerC replaces the static single connection to PeerB.
+    var peerCPeer = new DiscoveredPeer(peerC.Identity.DeviceId, peerC.Identity.DeviceIdHex, "PeerC", "PC", OsType.Windows,
+        IPAddress.Loopback, peerC.QuicPort, peerC.TcpPort, 4, 128 * 1024, 0, false);
+    var connC = await clientA.ConnectToPeerAsync(peerCPeer);
+    Assert(clientA.ConnectedPeer?.Peer.DeviceIdHex == peerC.Identity.DeviceIdHex, "Single connection should switch cleanly to PeerC");
+    Assert(connC.Peer.DeviceIdHex != peerB.Identity.DeviceIdHex, "Old peer remained active");
+
+    await clientA.DisconnectPeerAsync();
+    Assert(clientA.ConnectedPeer == null, "Disconnect should clear active static connection");
+    Directory.Delete(work, true);
+});
+
+await RunTestAsync("10. Self-Device Filtering in Discovery (Exact ID, BLE Prefix, Own IP+Port)", async () =>
+{
+    string work = Path.Combine(Path.GetTempPath(), $"xshare_self_{Guid.NewGuid():N}");
+    Directory.CreateDirectory(work);
+    await using var host = new XspTransferEngine(DeviceIdentity.LoadOrCreate(Path.Combine(work, "h")), "MyHost", Path.Combine(work, "dl"));
+    await host.StartAsync(0, 0, 0);
+
+    // 1. Exact own DeviceId
+    host.Discovery.InjectDirectPeer(new DiscoveredPeer(
+        host.Identity.DeviceId, host.Identity.DeviceIdHex, "SelfExact", "PC", OsType.Windows,
+        IPAddress.Parse("192.168.1.99"), 48555, 48556, 4, 512 * 1024, 1, false));
+    // 2. Own BLE 8-byte prefix padded
+    string myBleHex = host.Identity.DeviceIdHex[..16].PadRight(32, '0');
+    host.Discovery.InjectDirectPeer(new DiscoveredPeer(
+        Convert.FromHexString(myBleHex), myBleHex, "SelfBle", "PC", OsType.Windows,
+        IPAddress.Parse("192.168.1.99"), 48555, 48556, 4, 512 * 1024, 1, false));
+    // 3. Synthetic ID pointing to own loopback + own listening port
+    var fakeId = SHA256.HashData("127.0.0.1"u8)[..16];
+    host.Discovery.InjectDirectPeer(new DiscoveredPeer(
+        fakeId, Convert.ToHexStringLower(fakeId), "SelfLoopback", "PC", OsType.Windows,
+        IPAddress.Loopback, host.QuicPort, host.TcpPort, 4, 512 * 1024, 1, false));
+
+    Assert(host.Discovery.SnapshotPeers().Count == 0, $"Expected 0 peers after filtering self, got {host.Discovery.SnapshotPeers().Count}");
+
+    // 4. Genuine remote peer on different port/identity MUST be kept
+    byte[] otherId = SHA256.HashData("other-device"u8)[..16];
+    host.Discovery.InjectDirectPeer(new DiscoveredPeer(
+        otherId, Convert.ToHexStringLower(otherId), "RemotePhone", "Pixel", OsType.Android,
+        IPAddress.Loopback, (ushort)(host.QuicPort + 10), (ushort)(host.TcpPort + 10), 4, 512 * 1024, 2, false));
+    Assert(host.Discovery.SnapshotPeers().Count == 1, "Genuine non-self peer was wrongly filtered out");
+    Directory.Delete(work, true);
+});
+
 Console.WriteLine($"\nSummary: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;

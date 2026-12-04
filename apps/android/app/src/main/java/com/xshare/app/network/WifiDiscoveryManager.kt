@@ -35,6 +35,8 @@ class WifiDiscoveryManager(
     private var p2pChannel: WifiP2pManager.Channel? = null
     private var regListener: NsdManager.RegistrationListener? = null
     private var discListener: NsdManager.DiscoveryListener? = null
+    @Volatile private var ownServiceName: String? = null
+    @Volatile private var ownDeviceIdPrefix: String = ""
 
     fun detectCapabilities(): WifiCapabilities {
         val pm = context.packageManager
@@ -49,15 +51,23 @@ class WifiDiscoveryManager(
         return WifiCapabilities(direct, aware)
     }
 
-    fun startNsd(deviceName: String, tcpPort: Int) {
+    fun startNsd(deviceName: String, tcpPort: Int, deviceIdPrefix: String = "") {
         val mgr = nsdManager ?: return
+        ownDeviceIdPrefix = deviceIdPrefix
+        val requestedName = "XShare-$deviceName"
+        ownServiceName = requestedName
         val info = NsdServiceInfo().apply {
-            serviceName = "XShare-$deviceName"
+            serviceName = requestedName
             serviceType = SERVICE_TYPE
             port = tcpPort
+            if (deviceIdPrefix.isNotEmpty()) {
+                runCatching { setAttribute("devId", deviceIdPrefix) }
+            }
         }
         val reg = object : NsdManager.RegistrationListener {
-            override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {}
+            override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
+                ownServiceName = serviceInfo.serviceName
+            }
             override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
             override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {}
             override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
@@ -69,11 +79,20 @@ class WifiDiscoveryManager(
             override fun onDiscoveryStarted(regType: String) {}
             override fun onServiceFound(service: NsdServiceInfo) {
                 if (!service.serviceType.contains("_xshare")) return
+                if (service.serviceName == ownServiceName || service.serviceName == requestedName) return
                 @Suppress("DEPRECATION")
                 mgr.resolveService(service, object : NsdManager.ResolveListener {
                     override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
                     override fun onServiceResolved(resolved: NsdServiceInfo) {
-                        val ip = resolved.host?.hostAddress ?: return
+                        if (resolved.serviceName == ownServiceName || resolved.serviceName == requestedName) return
+                        val attrBytes = runCatching { resolved.attributes["devId"] }.getOrNull()
+                        val attrId = attrBytes?.toString(Charsets.UTF_8)
+                        if (!attrId.isNullOrEmpty() && ownDeviceIdPrefix.isNotEmpty() &&
+                            attrId.equals(ownDeviceIdPrefix, ignoreCase = true)) {
+                            return
+                        }
+                        val ip = resolved.host?.hostAddress?.substringBefore("%") ?: return
+                        if (ip in getAllLocalIpStrings()) return
                         onNsdEndpointFound(resolved.serviceName, ip, resolved.port)
                     }
                 })
@@ -115,6 +134,23 @@ class WifiDiscoveryManager(
         discListener?.let { runCatching { mgr?.stopServiceDiscovery(it) } }
         regListener = null
         discListener = null
+    }
+
+    fun getAllLocalIpStrings(): Set<String> {
+        val ips = mutableSetOf("127.0.0.1", "::1", "localhost")
+        runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces()
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp) continue
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val host = addrs.nextElement().hostAddress?.substringBefore("%")
+                    if (!host.isNullOrBlank()) ips += host
+                }
+            }
+        }
+        return ips
     }
 
     fun getLocalIpv4(): Inet4Address? {

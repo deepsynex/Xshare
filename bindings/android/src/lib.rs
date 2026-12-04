@@ -3,7 +3,7 @@
 use jni::objects::{GlobalRef, JClass, JString};
 use jni::sys::{jboolean, jlong};
 use jni::{JNIEnv, JavaVM};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
@@ -169,6 +169,67 @@ pub extern "system" fn Java_com_xshare_app_nativebridge_XShareNative_nativeInjec
         *b = v;
     }
     h.engine.inject_direct_peer(id, name, addr, is_quic != 0);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_xshare_app_nativebridge_XShareNative_nativeConnectPeer(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    peer_id_hex: JString,
+) -> jboolean {
+    if handle == 0 {
+        return 0;
+    }
+    let h = unsafe { &*(handle as *const AndroidHandle) };
+    let Ok(hx): Result<String, _> = env.get_string(&peer_id_hex).map(Into::into) else {
+        return 0;
+    };
+    if hx.len() != 32 {
+        return 0;
+    }
+    let mut id = [0u8; 16];
+    if !(0..16).all(|i| {
+        u8::from_str_radix(&hx[i * 2..i * 2 + 2], 16)
+            .map(|v| id[i] = v)
+            .is_ok()
+    }) {
+        return 0;
+    }
+    let eng = h.engine.clone();
+    u8::from(h.runtime.block_on(eng.connect_peer(id)).is_ok())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_xshare_app_nativebridge_XShareNative_nativeDisconnectPeer(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) {
+    if handle == 0 {
+        return;
+    }
+    let h = unsafe { &*(handle as *const AndroidHandle) };
+    h.runtime.block_on(h.engine.disconnect_peer());
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_xshare_app_nativebridge_XShareNative_nativeSetLocalIps(
+    mut env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    ips_json: JString,
+) {
+    if handle == 0 {
+        return;
+    }
+    let h = unsafe { &*(handle as *const AndroidHandle) };
+    let Ok(raw): Result<String, _> = env.get_string(&ips_json).map(Into::into) else {
+        return;
+    };
+    let strs: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+    let parsed: Vec<IpAddr> = strs.into_iter().filter_map(|s| s.parse().ok()).collect();
+    h.runtime.block_on(h.engine.set_local_ips(parsed));
 }
 
 #[no_mangle]

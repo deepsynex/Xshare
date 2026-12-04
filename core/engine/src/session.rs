@@ -407,20 +407,90 @@ pub async fn run_receiver_session(
     conn: XspConnection,
     mut ctrl: BiStream,
     peer_id: [u8; 16],
-    _peer_pubkey: [u8; 32],
+    peer_pubkey: [u8; 32],
+    sas_code: String,
 ) -> Result<(), EngineError> {
     let mut replay = ReplayGuard::new();
-    let offer_frame = ctrl.read_frame().await?;
-    replay.validate_and_record(
-        offer_frame.header.message_id,
-        offer_frame.header.timestamp_ms,
-        now_ms(),
-    )?;
+    let mut was_connected_ping = false;
+    let peer_hex_id = xsp_security::identity::encode_hex(&peer_id);
 
-    let XspPayload::TransferOffer(offer) = offer_frame.payload else {
-        return Err(EngineError::Protocol(
-            xsp_protocol::ProtocolError::MalformedFrame("expected TransferOffer"),
-        ));
+    let offer = loop {
+        let frame = match ctrl.read_frame().await {
+            Ok(f) => f,
+            Err(_) if was_connected_ping => {
+                let _ = engine.events_tx.send(EngineEvent::PeerDisconnected {
+                    peer_device_id_hex: peer_hex_id,
+                    reason: "Peer closed connection".to_owned(),
+                });
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        replay.validate_and_record(
+            frame.header.message_id,
+            frame.header.timestamp_ms,
+            now_ms(),
+        )?;
+        match frame.payload {
+            XspPayload::Ping(nonce) => {
+                let pong = XspFrame::new(
+                    0,
+                    new_msg_id(),
+                    engine.identity.device_id,
+                    peer_id,
+                    now_ms(),
+                    XspPayload::Pong(nonce),
+                );
+                ctrl.write_frame(&pong).await?;
+                if !was_connected_ping && peer_id != engine.identity.device_id {
+                    was_connected_ping = true;
+                    let remote = conn.remote_addr();
+                    let t_kind = conn.transport_kind();
+                    let t_label = match t_kind {
+                        xsp_discovery::TransportKind::LanQuic => "QUIC TLS 1.3".to_owned(),
+                        _ => "TCP TLS 1.3".to_owned(),
+                    };
+                    let peer_obj = {
+                        let mut reg = engine.registry.write().await;
+                        let mut base = reg.get(&peer_id).cloned().unwrap_or_else(|| DiscoveredPeer {
+                            device_id: peer_id,
+                            ed25519_pubkey: Some(peer_pubkey),
+                            device_name: format!("Peer ({})", remote.ip()),
+                            device_model: "XShare Device".to_owned(),
+                            os_type: xsp_protocol::OsType::Unknown,
+                            transport_mask: xsp_protocol::TRANSPORT_QUIC_LAN | xsp_protocol::TRANSPORT_TCP_TLS,
+                            max_streams: 8,
+                            max_chunk_size: xsp_protocol::XSP_DEFAULT_CHUNK_SIZE,
+                            trusted: false,
+                            last_seen_ms: now_ms(),
+                            endpoints: vec![xsp_discovery::TransportEndpoint {
+                                kind: xsp_discovery::TransportKind::LanQuic,
+                                addr: Some(std::net::SocketAddr::new(remote.ip(), 48555)),
+                                ble_identifier: None,
+                                signal_quality: 95,
+                            }],
+                        });
+                        base.ed25519_pubkey = Some(peer_pubkey);
+                        base.last_seen_ms = now_ms();
+                        reg.remove_synthetic_matching_addr(remote, &peer_id);
+                        reg.upsert_endpoint(base.clone());
+                        base
+                    };
+                    let _ = engine.events_tx.send(EngineEvent::PeerConnected {
+                        peer: peer_obj,
+                        sas_code: sas_code.clone(),
+                        transport: t_label,
+                    });
+                }
+            }
+            XspPayload::TransferOffer(offer) => break offer,
+            XspPayload::TransferCancel(_) => return Ok(()),
+            _ => {
+                return Err(EngineError::Protocol(
+                    xsp_protocol::ProtocolError::MalformedFrame("expected TransferOffer or Ping"),
+                ));
+            }
+        }
     };
     if offer.expires_at_ms < now_ms() {
         let rej = make_reject_frame(

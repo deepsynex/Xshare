@@ -6,12 +6,12 @@ pub mod session;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use tokio::sync::{broadcast, oneshot, Mutex, RwLock, Semaphore};
+use tokio::sync::{broadcast, oneshot, watch, Mutex, RwLock, Semaphore};
 use xsp_discovery::udp_beacon::LocalNodeConfig;
 use xsp_discovery::{DiscoveredPeer, PeerRegistry, TransportEndpoint, TransportKind, UdpDiscoveryService};
 use xsp_file_transfer::build_offer_entries;
@@ -47,6 +47,8 @@ pub enum EngineError {
     NoRecipients,
     #[error("Unknown peer")]
     UnknownPeer,
+    #[error("Cannot connect to your own device")]
+    SelfPeerRejected,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,11 +95,19 @@ pub struct TransferProgressEvent {
 #[serde(tag = "kind")]
 pub enum EngineEvent {
     PeerDiscovered { peer: DiscoveredPeer },
+    PeerRemoved { device_id_hex: String },
+    PeerConnected { peer: DiscoveredPeer, sas_code: String, transport: String },
+    PeerDisconnected { peer_device_id_hex: String, reason: String },
     IncomingOffer { offer: IncomingOfferPrompt },
     TransferProgress { progress: TransferProgressEvent },
     TransferCompleted { transfer_id_hex: String, peer_device_id_hex: String, verified: bool },
     TransferFailed { transfer_id_hex: String, peer_device_id_hex: String, error: String },
     PairingCodeReady { pairing_id_hex: String, peer_name: String, sas_code: String },
+}
+
+struct ActiveConnectionHandle {
+    peer_id: [u8; 16],
+    cancel_tx: watch::Sender<bool>,
 }
 
 pub struct XShareEngine {
@@ -107,8 +117,11 @@ pub struct XShareEngine {
     pub registry: Arc<RwLock<PeerRegistry>>,
     pub events_tx: broadcast::Sender<EngineEvent>,
     pending_decisions: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
-    pause_flags: Arc<RwLock<HashMap<String, Arc<tokio::sync::watch::Sender<bool>>>>>,
+    pause_flags: Arc<RwLock<HashMap<String, Arc<watch::Sender<bool>>>>>,
     memory_budget: Arc<Semaphore>,
+    listening_ports: RwLock<(u16, u16)>,
+    local_ips: RwLock<Vec<IpAddr>>,
+    active_connection: Mutex<Option<ActiveConnectionHandle>>,
 }
 
 impl XShareEngine {
@@ -117,6 +130,14 @@ impl XShareEngine {
         let trust_store = Arc::new(RwLock::new(TrustStore::load(&config.trust_store_path)?));
         let (events_tx, _) = broadcast::channel(256);
         let max_permits = config.max_in_flight_mb.max(4) * 2; // 512 KiB blocks
+        let mut initial_ips = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect("8.8.8.8:80").is_ok() {
+                if let Ok(local) = sock.local_addr() {
+                    initial_ips.push(local.ip());
+                }
+            }
+        }
         Ok(Arc::new(Self {
             config: RwLock::new(config),
             identity,
@@ -126,7 +147,41 @@ impl XShareEngine {
             pending_decisions: Arc::new(Mutex::new(HashMap::new())),
             pause_flags: Arc::new(RwLock::new(HashMap::new())),
             memory_budget: Arc::new(Semaphore::new(max_permits)),
+            listening_ports: RwLock::new((0, 0)),
+            local_ips: RwLock::new(initial_ips),
+            active_connection: Mutex::new(None),
         }))
+    }
+
+    pub async fn set_local_ips(&self, mut ips: Vec<IpAddr>) {
+        if !ips.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)) {
+            ips.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        }
+        *self.local_ips.write().await = ips;
+    }
+
+    pub fn is_self_sync(&self, device_id: &[u8; 16], addr: Option<SocketAddr>) -> bool {
+        if device_id == &self.identity.device_id {
+            return true;
+        }
+        if device_id[8..] == [0u8; 8] && device_id[..8] == self.identity.device_id[..8] {
+            return true;
+        }
+        if let Some(sa) = addr {
+            let (q_port, t_port) = self.listening_ports.try_read().map(|g| *g).unwrap_or((0, 0));
+            let is_own_port = (q_port > 0 && sa.port() == q_port) || (t_port > 0 && sa.port() == t_port);
+            if is_own_port {
+                if sa.ip().is_loopback() {
+                    return true;
+                }
+                if let Ok(ips) = self.local_ips.try_read() {
+                    if ips.contains(&sa.ip()) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
@@ -163,6 +218,7 @@ impl XShareEngine {
         let (quic_listener, tcp_listener) = start_listeners(quic_bind, tcp_bind, &self.identity).await?;
         let actual_quic = quic_listener.local_addr;
         let actual_tcp = tcp_listener.local_addr;
+        *self.listening_ports.write().await = (actual_quic.port(), actual_tcp.port());
 
         // Spawn discovery service
         let local_cfg = LocalNodeConfig {
@@ -192,8 +248,26 @@ impl XShareEngine {
         tokio::spawn(async move {
             loop {
                 if let Ok(Some(mut peer)) = disc.recv_once().await {
+                    if peer.device_id == engine_recv.identity.device_id {
+                        continue;
+                    }
                     peer.trusted = engine_recv.trust_store.read().await.is_paired(&peer.device_id);
-                    engine_recv.registry.write().await.upsert_endpoint(peer.clone());
+                    let removed = {
+                        let mut reg = engine_recv.registry.write().await;
+                        let mut rem = Vec::new();
+                        for ep in &peer.endpoints {
+                            if let Some(a) = ep.addr {
+                                rem.extend(reg.remove_synthetic_matching_addr(a, &peer.device_id));
+                            }
+                        }
+                        reg.upsert_endpoint(peer.clone());
+                        rem
+                    };
+                    for old_id in removed {
+                        let _ = engine_recv.events_tx.send(EngineEvent::PeerRemoved {
+                            device_id_hex: xsp_security::identity::encode_hex(&old_id),
+                        });
+                    }
                     let _ = engine_recv.events_tx.send(EngineEvent::PeerDiscovered { peer });
                 }
             }
@@ -297,6 +371,13 @@ impl XShareEngine {
             XSP_DEFAULT_CHUNK_SIZE,
             XSP_VERSION_1_0,
         );
+        let sas_code = pairing.compute_sas(
+            peer_hello.x25519_ephemeral_pubkey,
+            &peer_hello.nonce,
+            &resp_hello.nonce,
+            &peer_id,
+            &self.identity.device_id,
+        );
         let mut msg_id = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut msg_id);
         let ack_frame = XspFrame::new(
@@ -308,18 +389,27 @@ impl XShareEngine {
             XspPayload::HelloAck(resp_hello),
         );
         ctrl.write_frame(&ack_frame).await?;
-        session::run_receiver_session(self, conn, ctrl, peer_id, peer_hello.ed25519_pubkey).await
+        session::run_receiver_session(self, conn, ctrl, peer_id, peer_hello.ed25519_pubkey, sas_code).await
     }
 
     pub async fn connect_and_handshake(&self, peer: &DiscoveredPeer) -> Result<(XspConnection, BiStream), EngineError> {
+        let (conn, ctrl, _, _, _) = self.connect_and_handshake_with_sas(peer).await?;
+        Ok((conn, ctrl))
+    }
+
+    pub async fn connect_and_handshake_with_sas(
+        &self,
+        peer: &DiscoveredPeer,
+    ) -> Result<(XspConnection, BiStream, [u8; 16], [u8; 32], String), EngineError> {
         let conn = connect_best(peer, &self.identity).await?;
         let mut ctrl = conn.open_bi().await?;
         let pairing = PairingSession::new();
         let cfg = self.config.read().await.clone();
+        let client_nonce = pairing.nonce;
         let hello = build_signed_hello(
             &self.identity,
-            pairing.nonce,
-            pairing.nonce,
+            client_nonce,
+            client_nonce,
             pairing.public_key,
             cfg.max_streams_per_peer,
             XSP_DEFAULT_CHUNK_SIZE,
@@ -337,16 +427,191 @@ impl XShareEngine {
         );
         ctrl.write_frame(&frame).await?;
         let ack = ctrl.read_frame().await?;
-        match ack.payload {
-            XspPayload::HelloAck(h) => verify_hello_signature(&h)?,
+        let ack_hello = match ack.payload {
+            XspPayload::HelloAck(h) => {
+                verify_hello_signature(&h)?;
+                h
+            }
             _ => {
                 return Err(EngineError::Protocol(xsp_protocol::ProtocolError::MalformedFrame("expected HelloAck")));
             }
+        };
+        let actual_id = ack.header.sender_device_id;
+        if actual_id == self.identity.device_id {
+            return Err(EngineError::SelfPeerRejected);
         }
-        Ok((conn, ctrl))
+        let derived = xsp_security::identity::derive_device_id(&ack_hello.ed25519_pubkey);
+        if derived != actual_id {
+            return Err(EngineError::Security(xsp_security::SecurityError::CryptoVerificationFailed));
+        }
+        let sas_code = pairing.compute_sas(
+            ack_hello.x25519_ephemeral_pubkey,
+            &client_nonce,
+            &ack_hello.nonce,
+            &self.identity.device_id,
+            &actual_id,
+        );
+        Ok((conn, ctrl, actual_id, ack_hello.ed25519_pubkey, sas_code))
+    }
+
+    /// Establishes a verified static single XSP connection to one peer and maintains Ping/Pong keepalive.
+    pub async fn connect_peer(self: &Arc<Self>, peer_id: [u8; 16]) -> Result<(DiscoveredPeer, String, String), EngineError> {
+        self.disconnect_peer().await;
+
+        let peer = {
+            let reg = self.registry.read().await;
+            reg.get(&peer_id).cloned().ok_or(EngineError::UnknownPeer)?
+        };
+        if self.is_self_sync(&peer.device_id, peer.best_endpoint().and_then(|e| e.addr)) {
+            return Err(EngineError::SelfPeerRejected);
+        }
+
+        let (conn, mut ctrl, actual_id, actual_pubkey, sas_code) =
+            self.connect_and_handshake_with_sas(&peer).await?;
+
+        let ping_nonce = rand::thread_rng().next_u64();
+        let mut msg_id = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut msg_id);
+        ctrl.write_frame(&XspFrame::new(
+            FLAG_ACK_REQUESTED,
+            msg_id,
+            self.identity.device_id,
+            actual_id,
+            now_ms(),
+            XspPayload::Ping(ping_nonce),
+        ))
+        .await?;
+
+        let pong = tokio::time::timeout(Duration::from_secs(8), ctrl.read_frame())
+            .await
+            .map_err(|_| EngineError::Protocol(xsp_protocol::ProtocolError::MalformedFrame("Ping timeout")))??;
+        match pong.payload {
+            XspPayload::Pong(n) if n == ping_nonce => {}
+            _ => return Err(EngineError::Protocol(xsp_protocol::ProtocolError::MalformedFrame("expected Pong"))),
+        }
+
+        let remote_addr = conn.remote_addr();
+        let transport_kind = conn.transport_kind();
+        let transport_label = match transport_kind {
+            TransportKind::LanQuic => "QUIC TLS 1.3".to_owned(),
+            _ => "TCP TLS 1.3".to_owned(),
+        };
+        let trusted = self.trust_store.read().await.is_paired(&actual_id);
+        let mut updated_peer = DiscoveredPeer {
+            device_id: actual_id,
+            ed25519_pubkey: Some(actual_pubkey),
+            device_name: peer.device_name.clone(),
+            device_model: peer.device_model.clone(),
+            os_type: peer.os_type,
+            transport_mask: peer.transport_mask,
+            max_streams: peer.max_streams,
+            max_chunk_size: peer.max_chunk_size,
+            trusted,
+            last_seen_ms: now_ms(),
+            endpoints: peer.endpoints.clone(),
+        };
+        if !updated_peer.endpoints.iter().any(|e| e.addr == Some(remote_addr)) {
+            updated_peer.endpoints.push(TransportEndpoint {
+                kind: transport_kind,
+                addr: Some(remote_addr),
+                ble_identifier: None,
+                signal_quality: 100,
+            });
+        }
+
+        {
+            let mut reg = self.registry.write().await;
+            if actual_id != peer_id {
+                reg.remove(&peer_id);
+                let _ = self.events_tx.send(EngineEvent::PeerRemoved {
+                    device_id_hex: xsp_security::identity::encode_hex(&peer_id),
+                });
+            }
+            for rem in reg.remove_synthetic_matching_addr(remote_addr, &actual_id) {
+                let _ = self.events_tx.send(EngineEvent::PeerRemoved {
+                    device_id_hex: xsp_security::identity::encode_hex(&rem),
+                });
+            }
+            reg.upsert_endpoint(updated_peer.clone());
+            if let Some(existing) = reg.get(&actual_id) {
+                updated_peer = existing.clone();
+            }
+        }
+
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        *self.active_connection.lock().await = Some(ActiveConnectionHandle {
+            peer_id: actual_id,
+            cancel_tx,
+        });
+
+        let _ = self.events_tx.send(EngineEvent::PeerConnected {
+            peer: updated_peer.clone(),
+            sas_code: sas_code.clone(),
+            transport: transport_label.clone(),
+        });
+
+        // Keepalive Ping/Pong loop holding the single static control session open cleanly.
+        let eng = self.clone();
+        let peer_hex = xsp_security::identity::encode_hex(&actual_id);
+        tokio::spawn(async move {
+            let _keep_conn = conn;
+            loop {
+                tokio::select! {
+                    _ = cancel_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(12)) => {
+                        if *cancel_rx.borrow() {
+                            break;
+                        }
+                        let nonce = rand::thread_rng().next_u64();
+                        let mut mid = [0u8; 16];
+                        rand::thread_rng().fill_bytes(&mut mid);
+                        let ping = XspFrame::new(
+                            FLAG_ACK_REQUESTED,
+                            mid,
+                            eng.identity.device_id,
+                            actual_id,
+                            now_ms(),
+                            XspPayload::Ping(nonce),
+                        );
+                        if ctrl.write_frame(&ping).await.is_err() {
+                            break;
+                        }
+                        match tokio::time::timeout(Duration::from_secs(8), ctrl.read_frame()).await {
+                            Ok(Ok(frame)) if matches!(frame.payload, XspPayload::Pong(n) if n == nonce) => {}
+                            _ => break,
+                        }
+                    }
+                }
+            }
+            if !*cancel_rx.borrow() {
+                let mut g = eng.active_connection.lock().await;
+                if g.as_ref().map(|a| a.peer_id == actual_id).unwrap_or(false) {
+                    *g = None;
+                    let _ = eng.events_tx.send(EngineEvent::PeerDisconnected {
+                        peer_device_id_hex: peer_hex,
+                        reason: "Connection closed".to_owned(),
+                    });
+                }
+            }
+        });
+
+        Ok((updated_peer, sas_code, transport_label))
+    }
+
+    pub async fn disconnect_peer(&self) {
+        if let Some(prev) = self.active_connection.lock().await.take() {
+            let _ = prev.cancel_tx.send(true);
+            let _ = self.events_tx.send(EngineEvent::PeerDisconnected {
+                peer_device_id_hex: xsp_security::identity::encode_hex(&prev.peer_id),
+                reason: "Disconnected by user".to_owned(),
+            });
+        }
     }
 
     pub fn inject_direct_peer(&self, device_id: [u8; 16], name: String, addr: SocketAddr, quic: bool) {
+        if self.is_self_sync(&device_id, Some(addr)) {
+            return;
+        }
         let kind = if quic { TransportKind::LanQuic } else { TransportKind::LanTcpTls };
         let peer = DiscoveredPeer {
             device_id,
@@ -367,6 +632,9 @@ impl XShareEngine {
             }],
         };
         if let Ok(mut reg) = self.registry.try_write() {
+            if reg.find_verified_by_endpoint(addr).is_some() && reg.get(&device_id).is_none() {
+                return;
+            }
             reg.upsert_endpoint(peer.clone());
         }
         let _ = self.events_tx.send(EngineEvent::PeerDiscovered { peer });

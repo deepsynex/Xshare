@@ -25,9 +25,19 @@ data class PeerUiModel(
     val name: String,
     val model: String,
     val osType: Int,
+    val endpointSummary: String,
     val transportLabel: String,
     val signalQuality: Int,
-    val trusted: Boolean
+    val trusted: Boolean,
+    val isVerified: Boolean = false
+)
+
+data class ConnectedPeerUiModel(
+    val deviceIdHex: String,
+    val name: String,
+    val osType: Int,
+    val sasCode: String,
+    val transportLabel: String
 )
 
 data class IncomingOfferUiModel(
@@ -62,6 +72,7 @@ data class HistoryItemUiModel(
 )
 
 data class XShareUiState(
+    val myDeviceIdHex: String = "",
     val deviceName: String = Build.MODEL ?: "Android Device",
     val localIp: String = "Checking Wi-Fi...",
     val discoveryActive: Boolean = false,
@@ -71,7 +82,8 @@ data class XShareUiState(
     val wifiAwareAvailable: Boolean = false,
     val bleAvailable: Boolean = false,
     val peers: List<PeerUiModel> = emptyList(),
-    val selectedPeerIds: Set<String> = emptySet(),
+    val connectedPeer: ConnectedPeerUiModel? = null,
+    val isConnecting: Boolean = false,
     val stagedPaths: List<String> = emptyList(),
     val pendingOffer: IncomingOfferUiModel? = null,
     val activeTransfers: Map<String, TransferProgressUiModel> = emptyMap(),
@@ -122,7 +134,7 @@ class XShareViewModel(app: Application) : AndroidViewModel(app), XShareEventList
         wifiManager = WifiDiscoveryManager(
             ctx,
             onNsdEndpointFound = { name, ip, port ->
-                if (nativeHandle != 0L) {
+                if (nativeHandle != 0L && ip !in wifiManager.getAllLocalIpStrings()) {
                     val syntheticId = name.padEnd(32, '0').take(32)
                         .toByteArray().joinToString("") { "%02x".format(it) }.take(32)
                     XShareNative.nativeInjectPeer(nativeHandle, syntheticId, name, "$ip:$port", false)
@@ -133,13 +145,20 @@ class XShareViewModel(app: Application) : AndroidViewModel(app), XShareEventList
             }
         )
         bleManager = BleDiscoveryManager(ctx) { beacon ->
-            if (nativeHandle != 0L && beacon.ipv4 != null && beacon.port > 0) {
+            val myPrefix = _state.value.myDeviceIdHex.take(16)
+            val beaconIp = beacon.ipv4
+            if (nativeHandle != 0L &&
+                beaconIp != null &&
+                beacon.port > 0 &&
+                !beacon.deviceIdPrefixHex.equals(myPrefix, ignoreCase = true) &&
+                beaconIp !in wifiManager.getAllLocalIpStrings()
+            ) {
                 val fullHex = beacon.deviceIdPrefixHex.padEnd(32, '0')
                 XShareNative.nativeInjectPeer(
                     nativeHandle,
                     fullHex,
-                    "BLE Peer (${beacon.deviceIdPrefixHex.take(6)})",
-                    "${beacon.ipv4}:${beacon.port}",
+                    "Nearby (${beacon.deviceIdPrefixHex.take(6)})",
+                    "$beaconIp:${beacon.port}",
                     true
                 )
             }
@@ -148,20 +167,24 @@ class XShareViewModel(app: Application) : AndroidViewModel(app), XShareEventList
         val wifiCaps = wifiManager.detectCapabilities()
         val localIpv4 = wifiManager.getLocalIpv4()
         val devIdHex = if (started) XShareNative.nativeGetDeviceIdHex(nativeHandle) else ""
+        if (started) {
+            XShareNative.nativeSetLocalIps(nativeHandle, JSONArray(wifiManager.getAllLocalIpStrings().toList()).toString())
+        }
         val devIdBytes = devIdHex.chunked(2).mapNotNull { it.toIntOrNull(16)?.toByte() }.toByteArray()
 
         _state.update {
             it.copy(
+                myDeviceIdHex = devIdHex,
                 localIp = localIpv4?.hostAddress ?: "No Wi-Fi IPv4",
                 discoveryActive = started,
                 wifiDirectAvailable = wifiCaps.wifiDirectSupported,
                 wifiAwareAvailable = wifiCaps.wifiAwareSupported,
                 bleAvailable = bleManager.isSupported(),
-                statusBanner = if (started) "Discovering nearby devices over Wi-Fi & BLE" else "Native engine failed to start"
+                statusBanner = if (started) "Step 1: Choose & connect to a nearby device" else "Native engine failed to start"
             )
         }
         if (started) {
-            wifiManager.startNsd(_state.value.deviceName, 48556)
+            wifiManager.startNsd(_state.value.deviceName, 48556, devIdHex.take(16))
             runCatching {
                 bleManager.startAdvertising(devIdBytes, 48555, localIpv4)
                 bleManager.startScanning()
@@ -172,44 +195,69 @@ class XShareViewModel(app: Application) : AndroidViewModel(app), XShareEventList
     fun refreshDiscovery() {
         val localIpv4 = wifiManager.getLocalIpv4()
         val devIdHex = if (nativeHandle != 0L) XShareNative.nativeGetDeviceIdHex(nativeHandle) else ""
+        if (nativeHandle != 0L) {
+            XShareNative.nativeSetLocalIps(nativeHandle, JSONArray(wifiManager.getAllLocalIpStrings().toList()).toString())
+        }
         val devIdBytes = devIdHex.chunked(2).mapNotNull { it.toIntOrNull(16)?.toByte() }.toByteArray()
         wifiManager.stop()
         bleManager.stop()
-        wifiManager.startNsd(_state.value.deviceName, 48556)
+        wifiManager.startNsd(_state.value.deviceName, 48556, devIdHex.take(16))
         runCatching {
             bleManager.startAdvertising(devIdBytes, 48555, localIpv4)
             bleManager.startScanning()
         }
         _state.update {
             it.copy(
+                myDeviceIdHex = devIdHex,
                 localIp = localIpv4?.hostAddress ?: "No Wi-Fi IPv4",
-                statusBanner = "Refreshing nearby devices..."
+                statusBanner = "Scanning Wi-Fi & BLE for nearby devices..."
             )
         }
     }
 
-    fun addManualPeer(ipPortRaw: String) {
+    fun addManualPeerAndConnect(ipPortRaw: String) {
         val trimmed = ipPortRaw.trim()
         if (trimmed.isEmpty() || nativeHandle == 0L) return
         val hasPort = trimmed.contains(":")
         val endpoint = if (hasPort) trimmed else "$trimmed:48555"
         val hostOnly = endpoint.substringBefore(":")
+        if (hostOnly in wifiManager.getAllLocalIpStrings()) {
+            _state.update { it.copy(statusBanner = "Cannot connect to your own device's IP ($hostOnly).") }
+            return
+        }
         val idBytes = java.security.MessageDigest.getInstance("SHA-256")
             .digest(endpoint.toByteArray()).copyOf(16)
         val idHex = idBytes.joinToString("") { "%02x".format(it) }
-        XShareNative.nativeInjectPeer(nativeHandle, idHex, "Windows PC ($hostOnly)", endpoint, true)
-        _state.update { it.copy(statusBanner = "Added direct peer $endpoint") }
+        XShareNative.nativeInjectPeer(nativeHandle, idHex, "Device ($hostOnly)", endpoint, true)
+        connectPeer(idHex)
     }
 
-    fun togglePeerSelection(deviceIdHex: String) {
-        _state.update { cur ->
-            val next = if (deviceIdHex in cur.selectedPeerIds) {
-                cur.selectedPeerIds - deviceIdHex
-            } else {
-                cur.selectedPeerIds + deviceIdHex
-            }
-            cur.copy(selectedPeerIds = next)
+    fun connectPeer(deviceIdHex: String) {
+        if (nativeHandle == 0L) return
+        if (deviceIdHex.equals(_state.value.myDeviceIdHex, ignoreCase = true)) {
+            _state.update { it.copy(statusBanner = "Cannot connect to your own device.") }
+            return
         }
+        _state.update { it.copy(isConnecting = true, statusBanner = "Connecting & verifying XSP v1.0...") }
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = XShareNative.nativeConnectPeer(nativeHandle, deviceIdHex)
+            if (!ok) {
+                _state.update {
+                    it.copy(
+                        isConnecting = false,
+                        statusBanner = "Connection failed — verify the target XShare app is open on the same Wi-Fi."
+                    )
+                }
+            }
+        }
+    }
+
+    fun disconnectPeer() {
+        if (nativeHandle == 0L) return
+        viewModelScope.launch(Dispatchers.IO) {
+            XShareNative.nativeDisconnectPeer(nativeHandle)
+        }
+        _state.update { it.copy(connectedPeer = null, isConnecting = false, statusBanner = "Disconnected") }
     }
 
     fun addSelectedUris(uris: List<Uri>) {
@@ -233,21 +281,24 @@ class XShareViewModel(app: Application) : AndroidViewModel(app), XShareEventList
 
     fun sendStagedFiles() {
         val cur = _state.value
-        if (nativeHandle == 0L || cur.selectedPeerIds.isEmpty() || cur.stagedPaths.isEmpty()) return
+        val target = cur.connectedPeer ?: return
+        if (nativeHandle == 0L || cur.stagedPaths.isEmpty()) return
+        val pathsCopy = cur.stagedPaths.toList()
+        _state.update { it.copy(stagedPaths = emptyList()) }
         viewModelScope.launch(Dispatchers.IO) {
-            val peersJson = JSONArray(cur.selectedPeerIds.toList()).toString()
-            val pathsJson = JSONArray(cur.stagedPaths).toString()
+            val peersJson = JSONArray(listOf(target.deviceIdHex)).toString()
+            val pathsJson = JSONArray(pathsCopy).toString()
             val tid = XShareNative.nativeSendFiles(nativeHandle, peersJson, pathsJson)
             if (tid.isNotEmpty()) {
                 _state.update {
                     it.copy(
-                        statusBanner = "Transfer started ($tid)",
+                        statusBanner = "Sending ${pathsCopy.size} item(s) to ${target.name}...",
                         history = listOf(
                             HistoryItemUiModel(
                                 tid,
-                                "${cur.selectedPeerIds.size} device(s)",
+                                target.name,
                                 "Sent",
-                                cur.stagedPaths.size,
+                                pathsCopy.size,
                                 0L,
                                 System.currentTimeMillis(),
                                 "In Progress"
@@ -279,33 +330,88 @@ class XShareViewModel(app: Application) : AndroidViewModel(app), XShareEventList
         _state.update { it.copy(autoAcceptTrusted = enabled) }
     }
 
+    private fun parsePeerJson(p: JSONObject): PeerUiModel? {
+        val idBytes = p.optJSONArray("device_id") ?: return null
+        val idHex = (0 until idBytes.length()).joinToString("") { "%02x".format(idBytes.optInt(it)) }
+        if (idHex.equals(_state.value.myDeviceIdHex, ignoreCase = true)) return null
+
+        val osStr = p.optString("os_type", "")
+        val osInt = when (osStr) {
+            "Android" -> 1
+            "Windows" -> 2
+            "MacOs" -> 3
+            "Ios" -> 4
+            else -> p.optInt("os_type", 0)
+        }
+        val eps = p.optJSONArray("endpoints")
+        val firstAddr = if (eps != null && eps.length() > 0) eps.getJSONObject(0).optString("addr", "") else ""
+        val hostOnly = firstAddr.substringBefore(":")
+        if (hostOnly.isNotEmpty() && hostOnly in wifiManager.getAllLocalIpStrings()) {
+            // Keep own IP out of discovery unless non-default test port
+            val port = firstAddr.substringAfter(":", "0").toIntOrNull() ?: 0
+            if (port == 48555 || port == 48556 || port == 0) return null
+        }
+
+        val hasPubkey = !p.isNull("ed25519_pubkey")
+        return PeerUiModel(
+            deviceIdHex = idHex,
+            name = p.optString("device_name", "Unknown Device"),
+            model = p.optString("device_model", ""),
+            osType = osInt,
+            endpointSummary = firstAddr,
+            transportLabel = if (hasPubkey) "Verified XSP • Wi-Fi" else "Nearby Wi-Fi / BLE",
+            signalQuality = 95,
+            trusted = p.optBoolean("trusted", false),
+            isVerified = hasPubkey
+        )
+    }
+
     override fun onEngineEvent(eventJson: String) {
         val root = runCatching { JSONObject(eventJson) }.getOrNull() ?: return
         when (root.optString("kind")) {
             "PeerDiscovered" -> {
-                val p = root.optJSONObject("peer") ?: return
-                val idBytes = p.optJSONArray("device_id") ?: return
-                val idHex = (0 until idBytes.length()).joinToString("") { "%02x".format(idBytes.optInt(it)) }
-                val osStr = p.optString("os_type", "")
-                val osInt = when (osStr) {
-                    "Android" -> 1
-                    "Windows" -> 2
-                    "MacOs" -> 3
-                    "Ios" -> 4
-                    else -> p.optInt("os_type", 0)
-                }
-                val uiPeer = PeerUiModel(
-                    deviceIdHex = idHex,
-                    name = p.optString("device_name", "Unknown"),
-                    model = p.optString("device_model", ""),
-                    osType = osInt,
-                    transportLabel = "Wi-Fi QUIC / TLS",
-                    signalQuality = 95,
-                    trusted = p.optBoolean("trusted", false)
-                )
+                val uiPeer = parsePeerJson(root.optJSONObject("peer") ?: return) ?: return
                 _state.update { cur ->
-                    val filtered = cur.peers.filterNot { it.deviceIdHex == idHex }
+                    val filtered = cur.peers.filterNot { it.deviceIdHex == uiPeer.deviceIdHex }
                     cur.copy(peers = listOf(uiPeer) + filtered)
+                }
+            }
+            "PeerRemoved" -> {
+                val removedHex = root.optString("device_id_hex")
+                _state.update { cur ->
+                    cur.copy(peers = cur.peers.filterNot { it.deviceIdHex == removedHex })
+                }
+            }
+            "PeerConnected" -> {
+                val uiPeer = parsePeerJson(root.optJSONObject("peer") ?: return) ?: return
+                val sas = root.optString("sas_code", "------")
+                val transport = root.optString("transport", "QUIC TLS 1.3")
+                _state.update { cur ->
+                    val filtered = cur.peers.filterNot { it.deviceIdHex == uiPeer.deviceIdHex }
+                    cur.copy(
+                        peers = listOf(uiPeer) + filtered,
+                        isConnecting = false,
+                        connectedPeer = ConnectedPeerUiModel(
+                            deviceIdHex = uiPeer.deviceIdHex,
+                            name = uiPeer.name,
+                            osType = uiPeer.osType,
+                            sasCode = sas,
+                            transportLabel = transport
+                        ),
+                        statusBanner = "Connected to ${uiPeer.name} ($transport • Code: $sas)"
+                    )
+                }
+            }
+            "PeerDisconnected" -> {
+                val pid = root.optString("peer_device_id_hex")
+                val reason = root.optString("reason", "Disconnected")
+                _state.update { cur ->
+                    val nextConn = if (cur.connectedPeer?.deviceIdHex == pid) null else cur.connectedPeer
+                    cur.copy(
+                        connectedPeer = nextConn,
+                        isConnecting = false,
+                        statusBanner = if (nextConn == null) "Disconnected ($reason)" else cur.statusBanner
+                    )
                 }
             }
             "IncomingOffer" -> {
@@ -336,6 +442,7 @@ class XShareViewModel(app: Application) : AndroidViewModel(app), XShareEventList
                 val tid = pr.optString("transfer_id_hex")
                 val pid = pr.optString("peer_device_id_hex")
                 val key = "$tid:$pid"
+                val rawState = pr.optString("state", "Transferring")
                 val model = TransferProgressUiModel(
                     transferIdHex = tid,
                     peerIdHex = pid,
@@ -343,22 +450,51 @@ class XShareViewModel(app: Application) : AndroidViewModel(app), XShareEventList
                     bytesTransferred = pr.optLong("bytes_transferred"),
                     totalBytes = pr.optLong("total_bytes"),
                     speedBps = pr.optLong("speed_bps"),
-                    state = pr.optString("state")
+                    state = if (rawState.equals("Completed", true)) "Transferring" else rawState
                 )
-                _state.update { cur -> cur.copy(activeTransfers = cur.activeTransfers + (key to model)) }
+                _state.update { cur ->
+                    val base = if (cur.activeTransfers.isNotEmpty() &&
+                        !cur.activeTransfers.containsKey(key) &&
+                        cur.activeTransfers.values.all { it.state == "Completed" || it.state.startsWith("Failed") }
+                    ) emptyMap() else cur.activeTransfers
+                    cur.copy(activeTransfers = base + (key to model))
+                }
             }
             "TransferCompleted" -> {
                 val tid = root.optString("transfer_id_hex")
+                val pid = root.optString("peer_device_id_hex")
+                val key = "$tid:$pid"
                 _state.update { cur ->
+                    val existing = cur.activeTransfers[key]
+                    val updatedActive = if (existing != null) {
+                        cur.activeTransfers + (key to existing.copy(
+                            bytesTransferred = existing.totalBytes,
+                            speedBps = 0L,
+                            state = "Completed"
+                        ))
+                    } else cur.activeTransfers
                     val updatedHist = cur.history.map {
                         if (it.transferIdHex == tid) it.copy(status = "Verified (SHA-256)") else it
                     }
-                    cur.copy(statusBanner = "Transfer $tid verified with SHA-256", history = updatedHist)
+                    cur.copy(
+                        activeTransfers = updatedActive,
+                        statusBanner = "Transfer $tid verified with SHA-256",
+                        history = updatedHist
+                    )
                 }
             }
             "TransferFailed" -> {
+                val tid = root.optString("transfer_id_hex")
+                val pid = root.optString("peer_device_id_hex")
+                val key = "$tid:$pid"
                 val err = root.optString("error")
-                _state.update { it.copy(statusBanner = "Transfer error: $err") }
+                _state.update { cur ->
+                    val existing = cur.activeTransfers[key]
+                    val updatedActive = if (existing != null) {
+                        cur.activeTransfers + (key to existing.copy(speedBps = 0L, state = "Failed: $err"))
+                    } else cur.activeTransfers
+                    cur.copy(activeTransfers = updatedActive, statusBanner = "Transfer error: $err")
+                }
             }
         }
     }
