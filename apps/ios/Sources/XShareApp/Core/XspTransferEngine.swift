@@ -1,7 +1,9 @@
+import BackgroundTasks
 import CryptoKit
 import Foundation
 import Network
 import UIKit
+import UserNotifications
 
 public struct IncomingOfferPrompt: Identifiable, Sendable {
     public var id: String { transferIdHex }
@@ -86,18 +88,33 @@ private struct ResumeJournal: Codable {
 /// Real XSP v1.0 streaming QUIC / TLS 1.3 transfer engine for iOS using Network.framework + CryptoKit.
 @MainActor
 public final class XspTransferEngine: ObservableObject {
-    @Published public var deviceName: String = UIDevice.current.name
-    @Published public var discoverable: Bool = true
+    public nonisolated static let bgTaskIdentifier = "com.xshare.ios.bgtransfer"
+    private nonisolated static let bgRegisterLock = NSLock()
+    private nonisolated(unsafe) static var bgTaskRegistered = false
+
+    @Published public var deviceName: String = UIDevice.current.name {
+        didSet { wireless?.syncConfig(deviceName: deviceName) }
+    }
+    @Published public var discoverable: Bool = true {
+        didSet { wireless?.syncConfig(discoverable: discoverable) }
+    }
     @Published public var autoAcceptTrusted: Bool = false
     @Published public var preferQuic: Bool = true
+    @Published public var backgroundRunningEnabled: Bool = true {
+        didSet { wireless?.syncConfig(backgroundEnabled: backgroundRunningEnabled) }
+    }
     @Published public var trustedDeviceIdsHex: Set<String> = []
     @Published public var stagedFileURLs: [URL] = []
     @Published public var pendingOffer: IncomingOfferPrompt?
     @Published public var activeTransfers: [String: TransferProgressItem] = [:]
     @Published public var history: [TransferHistoryRecord] = []
     @Published public var statusBanner: String = "Starting XShare engine..."
-    @Published public var listeningQuicPort: UInt16 = 0
-    @Published public var listeningTcpPort: UInt16 = 0
+    @Published public var listeningQuicPort: UInt16 = 0 {
+        didSet { wireless?.syncConfig(quicPort: listeningQuicPort) }
+    }
+    @Published public var listeningTcpPort: UInt16 = 0 {
+        didSet { wireless?.syncConfig(tcpPort: listeningTcpPort) }
+    }
     @Published public var connectedPeer: ConnectedPeerSession?
     @Published public var isConnecting: Bool = false
     @Published public var pairingPin: String = XspPinPairing.generatePin4Digit()
@@ -198,6 +215,8 @@ public final class XspTransferEngine: ObservableObject {
     private var pendingContinuation: CheckedContinuation<Bool, Never>?
     private var pausedTransfers: Set<String> = []
     private var cancelledTransfers: Set<String> = []
+    private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
+    private var servicesStarted = false
 
     public init() {
         let initialPin = XspPinPairing.generatePin4Digit()
@@ -210,12 +229,13 @@ public final class XspTransferEngine: ObservableObject {
         self.downloadDirectory = docs.appendingPathComponent("XShare", isDirectory: true)
         try? FileManager.default.createDirectory(at: downloadDirectory, withIntermediateDirectories: true)
 
-        self.wireless = AppleWirelessCoordinator(
-            identity: identity,
-            deviceNameProvider: { [weak self] in self?.deviceName ?? "iPhone" },
-            quicPortProvider: { [weak self] in self?.listeningQuicPort ?? XspConstants.quicPort },
-            tcpPortProvider: { [weak self] in self?.listeningTcpPort ?? XspConstants.tcpPort },
-            isDiscoverableProvider: { [weak self] in self?.discoverable ?? true }
+        self.wireless = AppleWirelessCoordinator(identity: identity)
+        self.wireless.syncConfig(
+            deviceName: deviceName,
+            quicPort: XspConstants.quicPort,
+            tcpPort: XspConstants.tcpPort,
+            discoverable: discoverable,
+            backgroundEnabled: backgroundRunningEnabled
         )
         self.wireless.onIncomingBleChannel = { [weak self] bleId, channel in
             Task.detached { [weak self] in
@@ -223,6 +243,84 @@ public final class XspTransferEngine: ObservableObject {
             }
         }
         refreshRecentFiles()
+    }
+
+    nonisolated public static func registerBackgroundTasks() {
+        bgRegisterLock.lock()
+        let already = bgTaskRegistered
+        bgTaskRegistered = true
+        bgRegisterLock.unlock()
+        guard !already else { return }
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: bgTaskIdentifier, using: nil) { task in
+            task.expirationHandler = {
+                task.setTaskCompleted(success: false)
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 8.0) {
+                task.setTaskCompleted(success: true)
+            }
+        }
+    }
+
+    public func handleScenePhaseChanged(isActive: Bool, isBackground: Bool) {
+        if isBackground {
+            let hasLiveWork = !activeTransfers.isEmpty || pendingOffer != nil || connectedPeer != nil
+            if backgroundRunningEnabled {
+                if hasLiveWork {
+                    beginBackgroundAssertion()
+                }
+                scheduleBackgroundKeepaliveTask()
+                if !hasLiveWork {
+                    wireless.pauseNetworkSocketsForBackground()
+                }
+            } else {
+                wireless.pauseNetworkSocketsForBackground()
+                endBackgroundAssertionIfNeeded()
+            }
+        } else if isActive {
+            if tcpListener == nil || quicListener == nil {
+                startListeners()
+            }
+            wireless.resumeNetworkSocketsFromBackground()
+            refreshRecentFiles()
+            if activeTransfers.values.allSatisfy({ $0.state == "Completed" || $0.state.hasPrefix("Failed") || $0.state.hasPrefix("Rejected") }) {
+                UIApplication.shared.isIdleTimerDisabled = false
+                endBackgroundAssertionIfNeeded()
+            }
+        }
+    }
+
+    private func beginBackgroundAssertion() {
+        guard backgroundRunningEnabled, backgroundTaskId == .invalid else { return }
+        backgroundTaskId = UIApplication.shared.beginBackgroundTask(withName: "XShareTransfer") { [weak self] in
+            Task { @MainActor in
+                self?.wireless.pauseNetworkSocketsForBackground()
+                self?.endBackgroundAssertionIfNeeded()
+            }
+        }
+    }
+
+    private func endBackgroundAssertionIfNeeded() {
+        if backgroundTaskId != .invalid {
+            UIApplication.shared.endBackgroundTask(backgroundTaskId)
+            backgroundTaskId = .invalid
+        }
+    }
+
+    private func scheduleBackgroundKeepaliveTask() {
+        let req = BGProcessingTaskRequest(identifier: Self.bgTaskIdentifier)
+        req.requiresNetworkConnectivity = false
+        req.requiresExternalPower = false
+        req.earliestBeginDate = Date(timeIntervalSinceNow: 60)
+        try? BGTaskScheduler.shared.submit(req)
+    }
+
+    private func postBackgroundNotification(title: String, body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
     }
 
     public func refreshRecentFiles() {
@@ -277,8 +375,11 @@ public final class XspTransferEngine: ObservableObject {
     }
 
     public func startServices() {
+        guard !servicesStarted else { return }
+        servicesStarted = true
         startListeners()
         wireless.startDiscovery()
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 
     public func respondToPendingOffer(accept: Bool) {
@@ -537,50 +638,92 @@ public final class XspTransferEngine: ObservableObject {
             return
         }
 
-        // TCP + TLS 1.3 Listener (48556)
+        tcpListener?.cancel()
+        quicListener?.cancel()
+        tcpListener = nil
+        quicListener = nil
+
+        startTcpListener(identity: secId, port: NWEndpoint.Port(rawValue: XspConstants.tcpPort) ?? .any)
+        startQuicListener(identity: secId, port: NWEndpoint.Port(rawValue: XspConstants.quicPort) ?? .any)
+    }
+
+    private func startTcpListener(identity secId: sec_identity_t, port: NWEndpoint.Port, isFallback: Bool = false) {
         let tcpTlsParams = Self.makeTlsParameters(identity: secId, useQuic: false)
-        if let port = NWEndpoint.Port(rawValue: XspConstants.tcpPort),
-           let listener = try? NWListener(using: tcpTlsParams, on: port) {
-            listener.service = NWListener.Service(name: deviceName, type: "_xshare._tcp")
-            listener.stateUpdateHandler = { [weak self] state in
-                if case .ready = state, let actual = listener.port?.rawValue {
+        guard let listener = try? NWListener(using: tcpTlsParams, on: port) else { return }
+        listener.service = NWListener.Service(name: deviceName, type: "_xshare._tcp")
+        listener.stateUpdateHandler = { [weak self, weak listener] state in
+            switch state {
+            case .ready:
+                if let actual = listener?.port?.rawValue {
                     Task { @MainActor in
                         self?.listeningTcpPort = actual
-                        self?.statusBanner = "Listening (TCP+TLS :\(actual))"
+                        self?.statusBanner = "Ready (QUIC :\(self?.listeningQuicPort ?? 0) • TLS :\(actual))"
                     }
                 }
+            case .failed:
+                listener?.cancel()
+                if !isFallback {
+                    Task { @MainActor in
+                        self?.startTcpListener(identity: secId, port: .any, isFallback: true)
+                    }
+                }
+            case .cancelled:
+                Task { @MainActor in
+                    if self?.tcpListener === listener { self?.tcpListener = nil }
+                }
+            default:
+                break
             }
-            listener.newConnectionHandler = { [weak self] conn in
-                Task.detached { await self?.handleIncomingLink(.nw(conn, Self.extractHost(conn), "TCP TLS 1.3")) }
-            }
-            listener.start(queue: .global(qos: .userInitiated))
-            tcpListener = listener
         }
+        listener.newConnectionHandler = { [weak self] conn in
+            Task.detached { await self?.handleIncomingLink(.nw(conn, Self.extractHost(conn), "TCP TLS 1.3")) }
+        }
+        listener.start(queue: .global(qos: .userInitiated))
+        tcpListener = listener
+    }
 
-        // QUIC + TLS 1.3 Listener (48555)
+    private func startQuicListener(identity secId: sec_identity_t, port: NWEndpoint.Port, isFallback: Bool = false) {
         let quicParams = Self.makeTlsParameters(identity: secId, useQuic: true)
-        if let qPort = NWEndpoint.Port(rawValue: XspConstants.quicPort),
-           let qListener = try? NWListener(using: quicParams, on: qPort) {
-            qListener.stateUpdateHandler = { [weak self] state in
-                if case .ready = state, let actual = qListener.port?.rawValue {
+        guard let qListener = try? NWListener(using: quicParams, on: port) else { return }
+        qListener.stateUpdateHandler = { [weak self, weak qListener] state in
+            switch state {
+            case .ready:
+                if let actual = qListener?.port?.rawValue {
                     Task { @MainActor in
                         self?.listeningQuicPort = actual
                         self?.statusBanner = "Listening (QUIC :\(actual) • TLS :\(self?.listeningTcpPort ?? 0))"
                     }
                 }
+            case .failed:
+                qListener?.cancel()
+                if !isFallback {
+                    Task { @MainActor in
+                        self?.startQuicListener(identity: secId, port: .any, isFallback: true)
+                    }
+                }
+            case .cancelled:
+                Task { @MainActor in
+                    if self?.quicListener === qListener { self?.quicListener = nil }
+                }
+            default:
+                break
             }
-            qListener.newConnectionHandler = { [weak self] conn in
-                Task.detached { await self?.handleIncomingLink(.nw(conn, Self.extractHost(conn), "QUIC TLS 1.3")) }
-            }
-            qListener.start(queue: .global(qos: .userInitiated))
-            quicListener = qListener
         }
+        qListener.newConnectionHandler = { [weak self] conn in
+            Task.detached { await self?.handleIncomingLink(.nw(conn, Self.extractHost(conn), "QUIC TLS 1.3")) }
+        }
+        qListener.start(queue: .global(qos: .userInitiated))
+        quicListener = qListener
     }
 
     nonisolated private static func makeTlsParameters(identity: sec_identity_t?, useQuic: Bool) -> NWParameters {
         if useQuic {
             let opts = NWProtocolQUIC.Options(alpn: [XspConstants.alpn])
             opts.direction = .bidirectional
+            opts.initialMaxData = 10_485_760
+            opts.initialMaxStreamDataBidirectionalLocal = 2_097_152
+            opts.initialMaxStreamDataBidirectionalRemote = 2_097_152
+            opts.initialMaxStreamsBidirectional = 16
             let sec = opts.securityProtocolOptions
             sec_protocol_options_set_min_tls_protocol_version(sec, .TLSv13)
             if let identity { sec_protocol_options_set_local_identity(sec, identity) }
@@ -1073,6 +1216,13 @@ public final class XspTransferEngine: ObservableObject {
             Task { @MainActor in
                 self.pendingContinuation = continuation
                 self.pendingOffer = prompt
+                if UIApplication.shared.applicationState != .active {
+                    self.beginBackgroundAssertion()
+                    self.postBackgroundNotification(
+                        title: "Incoming XShare Transfer",
+                        body: "\(prompt.senderName) wants to send \(prompt.totalFiles) file(s)"
+                    )
+                }
             }
         }
     }
@@ -1092,6 +1242,10 @@ public final class XspTransferEngine: ObservableObject {
             activeTransfers.removeAll()
         }
         activeTransfers[item.id] = item
+        if backgroundRunningEnabled {
+            beginBackgroundAssertion()
+            UIApplication.shared.isIdleTimerDisabled = true
+        }
     }
 
     private func recordOutcome(tidHex: String, peerIdHex: String, peerName: String, direction: String, fileCount: Int, totalBytes: UInt64, status: String) async {
@@ -1122,6 +1276,13 @@ public final class XspTransferEngine: ObservableObject {
                 status: status
             ), at: 0)
             self.refreshRecentFiles()
+            if self.activeTransfers.values.allSatisfy({ $0.state == "Completed" || $0.state.hasPrefix("Failed") || $0.state.hasPrefix("Rejected") }) {
+                UIApplication.shared.isIdleTimerDisabled = false
+                if UIApplication.shared.applicationState != .active {
+                    self.postBackgroundNotification(title: "XShare Transfer Finished", body: "\(direction) \(fileCount) file(s) (\(peerName))")
+                }
+                self.endBackgroundAssertionIfNeeded()
+            }
         }
     }
 
@@ -1335,13 +1496,17 @@ public final class XspTransferEngine: ObservableObject {
         while acc.count < count {
             let need = count - acc.count
             let chunk: Data = try await withCheckedThrowingContinuation { cont in
+                let once = OnceFlag()
                 conn.receive(minimumIncompleteLength: 1, maximumLength: need) { data, _, isComplete, error in
+                    guard once.claim() else { return }
                     if let error {
                         cont.resume(throwing: error)
                     } else if let data, !data.isEmpty {
                         cont.resume(returning: data)
                     } else if isComplete {
                         cont.resume(throwing: XspProtocolError.malformedFrame("Unexpected EOF"))
+                    } else {
+                        cont.resume(throwing: XspProtocolError.malformedFrame("Empty socket read"))
                     }
                 }
             }

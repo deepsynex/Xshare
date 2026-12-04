@@ -26,10 +26,7 @@
         <false/>
     </dict>
     <key>UILaunchScreen</key>
-    <dict>
-        <key>UIColorName</key>
-        <string></string>
-    </dict>
+    <dict/>
     <key>UISupportedInterfaceOrientations</key>
     <array>
         <string>UIInterfaceOrientationPortrait</string>
@@ -44,13 +41,20 @@
         <string>_xshare._udp</string>
     </array>
     <key>NSBluetoothAlwaysUsageDescription</key>
-    <string>XShare uses Bluetooth Low Energy to discover nearby devices and bootstrap direct Wi-Fi connections.</string>
+    <string>XShare uses Bluetooth Low Energy to discover nearby devices and transfer files offline.</string>
+    <key>NSBluetoothPeripheralUsageDescription</key>
+    <string>XShare advertises and receives nearby Bluetooth Low Energy peer-to-peer connections.</string>
     <key>NSPhotoLibraryUsageDescription</key>
     <string>XShare needs access to Photos and Videos you choose to share with nearby devices.</string>
     <key>UIBackgroundModes</key>
     <array>
         <string>bluetooth-central</string>
         <string>bluetooth-peripheral</string>
+        <string>processing</string>
+    </array>
+    <key>BGTaskSchedulerPermittedIdentifiers</key>
+    <array>
+        <string>com.xshare.ios.bgtransfer</string>
     </array>
     <key>UIFileSharingEnabled</key>
     <true/>

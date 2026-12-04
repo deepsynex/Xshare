@@ -52,13 +52,26 @@ public enum XShareIosTab: String, CaseIterable {
     }
 }
 
+private enum XShareRootModal: Identifiable {
+    case send
+    case receive
+    case incoming(IncomingOfferPrompt)
+
+    var id: String {
+        switch self {
+        case .send: return "send"
+        case .receive: return "receive"
+        case let .incoming(offer): return "incoming:\(offer.id)"
+        }
+    }
+}
+
 public struct XShareRootView: View {
     @ObservedObject var engine: XspTransferEngine
     @ObservedObject var wireless: AppleWirelessCoordinator
 
     @State private var selectedTab: XShareIosTab = .home
-    @State private var showSendSheet = false
-    @State private var showReceiveSheet = false
+    @State private var activeModal: XShareRootModal?
     @State private var showActivityAlert = false
     @State private var showManualIpAlert = false
     @State private var manualIpDraft = ""
@@ -84,8 +97,8 @@ public struct XShareRootView: View {
                             wireless: wireless,
                             onBellTap: { showActivityAlert = true },
                             onSettingsTap: { selectedTab = .profile },
-                            onSendCardTap: { showSendSheet = true },
-                            onReceiveCardTap: { showReceiveSheet = true },
+                            onSendCardTap: { activeModal = .send },
+                            onReceiveCardTap: { activeModal = .receive },
                             onSeeAllFiles: {
                                 engine.refreshRecentFiles()
                                 selectedTab = .files
@@ -93,12 +106,12 @@ public struct XShareRootView: View {
                             onQuickShareFile: { file in
                                 engine.quickStageFile(file)
                                 if engine.connectedPeer == nil {
-                                    showSendSheet = true
+                                    activeModal = .send
                                 }
                             },
                             onPeerTap: { peer in
                                 if engine.connectedPeer?.peer.deviceIdHex == peer.deviceIdHex {
-                                    showSendSheet = true
+                                    activeModal = .send
                                 } else {
                                     pinPromptPeer = peer
                                     pinInput = ""
@@ -112,10 +125,10 @@ public struct XShareRootView: View {
                     case .files:
                         FilesBrowserView(
                             engine: engine,
-                            onOpenSendSheet: { showSendSheet = true },
+                            onOpenSendSheet: { activeModal = .send },
                             onQuickShareFile: { file in
                                 engine.quickStageFile(file)
-                                if engine.connectedPeer == nil { showSendSheet = true }
+                                if engine.connectedPeer == nil { activeModal = .send }
                             }
                         )
                     case .profile:
@@ -134,27 +147,38 @@ public struct XShareRootView: View {
             })
         }
         .preferredColorScheme(.dark)
-        .sheet(item: $engine.pendingOffer) { offer in
-            IncomingOfferConsentSheet(offer: offer) { accept in
-                engine.respondToPendingOffer(accept: accept)
+        .onChange(of: engine.pendingOffer?.id) { newId in
+            if newId != nil, let offer = engine.pendingOffer {
+                activeModal = .incoming(offer)
             }
         }
-        .sheet(isPresented: $showSendSheet) {
-            SendFilesSheetView(
-                engine: engine,
-                wireless: wireless,
-                onPickPeer: { peer in
-                    showSendSheet = false
-                    pinPromptPeer = peer
-                    pinInput = ""
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                        showPinPrompt = true
+        .sheet(item: $activeModal, onDismiss: {
+            if engine.pendingOffer != nil {
+                engine.respondToPendingOffer(accept: false)
+            }
+        }) { modal in
+            switch modal {
+            case .send:
+                SendFilesSheetView(
+                    engine: engine,
+                    wireless: wireless,
+                    onPickPeer: { peer in
+                        activeModal = nil
+                        pinPromptPeer = peer
+                        pinInput = ""
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            showPinPrompt = true
+                        }
                     }
+                )
+            case .receive:
+                ReceiveModeSheetView(engine: engine, wireless: wireless)
+            case let .incoming(offer):
+                IncomingOfferConsentSheet(offer: offer) { accept in
+                    engine.respondToPendingOffer(accept: accept)
+                    activeModal = nil
                 }
-            )
-        }
-        .sheet(isPresented: $showReceiveSheet) {
-            ReceiveModeSheetView(engine: engine, wireless: wireless)
+            }
         }
         .alert("Activity & Status", isPresented: $showActivityAlert) {
             Button("OK", role: .cancel) {}
@@ -748,8 +772,9 @@ private struct ProfileSettingsView: View {
                 }
                 .listRowBackground(XSharePalette.card)
 
-                Section("Visibility & Transport") {
+                Section("Visibility & Background") {
                     Toggle("Discoverable to Nearby Devices", isOn: $engine.discoverable)
+                    Toggle("Keep Running in Background", isOn: $engine.backgroundRunningEnabled)
                     Toggle("Auto-Accept Explicitly Trusted", isOn: $engine.autoAcceptTrusted)
                     Toggle("Prefer QUIC over TCP+TLS 1.3", isOn: $engine.preferQuic)
                     Button("Connect Manually by IP", action: onOpenManualIp)

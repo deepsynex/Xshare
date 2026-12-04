@@ -4,6 +4,7 @@ import Darwin
 import Foundation
 import Network
 import NetworkExtension
+import UIKit
 
 #if canImport(WiFiAware)
 import WiFiAware
@@ -122,13 +123,16 @@ public final class BleGattByteChannel: @unchecked Sendable {
     }
 }
 
-/// Coordinates iOS Bonjour (`_xshare._tcp`), BSD UDP multicast/subnet-broadcast XSP discovery (`48554`),
-/// CoreBluetooth GATT offline peer-to-peer transport + discovery, Wi-Fi Aware probing, and NEHotspotConfiguration joining.
+/// Coordinates iOS Bonjour (`_xshare._tcp`), thread-safe UDP multicast/broadcast XSP discovery (`48554`),
+/// CoreBluetooth GATT offline peer-to-peer transport + background state restoration, and NEHotspotConfiguration joining.
 public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate, CBPeripheralManagerDelegate {
     public static let xshareServiceUUID = CBUUID(string: XspConstants.bleServiceUUID)
     public static let xshareRxCharUUID = CBUUID(string: XspConstants.bleRxCharUUID)
     public static let xshareTxCharUUID = CBUUID(string: XspConstants.bleTxCharUUID)
     public static let xshareInfoCharUUID = CBUUID(string: XspConstants.bleInfoCharUUID)
+
+    private static let bleCentralRestoreId = "com.xshare.ios.ble.central"
+    private static let blePeripheralRestoreId = "com.xshare.ios.ble.peripheral"
 
     @Published public var peers: [DiscoveredPeer] = []
     @Published public var bleStateText: String = "Checking BLE..."
@@ -141,19 +145,27 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
 
     private let identity: XspDeviceIdentity
     private let deviceModelName = AppleWirelessCoordinator.hardwareModel()
-    private var deviceNameProvider: () -> String
-    private var quicPortProvider: () -> UInt16
-    private var tcpPortProvider: () -> UInt16
-    private var isDiscoverableProvider: () -> Bool
+
+    // Lock-protected thread-safe config mirror (prevents cross-thread @MainActor / Combine races)
+    private let configLock = NSLock()
+    private var cachedDeviceName: String = "iPhone"
+    private var cachedQuicPort: UInt16 = XspConstants.quicPort
+    private var cachedTcpPort: UInt16 = XspConstants.tcpPort
+    private var cachedDiscoverable: Bool = true
+    private var backgroundBleEnabled: Bool = true
 
     private var central: CBCentralManager?
     private var peripheral: CBPeripheralManager?
     private var browser: NWBrowser?
+
+    private let udpLock = NSLock()
     private var udpFd: Int32 = -1
     private var udpRunning = false
     private let udpQueue = DispatchQueue(label: "com.xshare.ios.udp", qos: .utility)
+    private var announceWorkItem: DispatchWorkItem?
 
     private var gattServiceAdded = false
+    private var gattServiceRegistered = false
     private var serverTxChar: CBMutableCharacteristic?
     private var serverRxChar: CBMutableCharacteristic?
     private var serverInfoChar: CBMutableCharacteristic?
@@ -168,18 +180,8 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
     private var clientWriteQueues: [String: [Data]] = [:]
     private var clientWriteInFlight: Set<String> = []
 
-    public init(
-        identity: XspDeviceIdentity,
-        deviceNameProvider: @escaping () -> String,
-        quicPortProvider: @escaping () -> UInt16,
-        tcpPortProvider: @escaping () -> UInt16,
-        isDiscoverableProvider: @escaping () -> Bool
-    ) {
+    public init(identity: XspDeviceIdentity) {
         self.identity = identity
-        self.deviceNameProvider = deviceNameProvider
-        self.quicPortProvider = quicPortProvider
-        self.tcpPortProvider = tcpPortProvider
-        self.isDiscoverableProvider = isDiscoverableProvider
         super.init()
 
         #if canImport(WiFiAware)
@@ -189,13 +191,53 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
         #endif
     }
 
+    public func syncConfig(
+        deviceName: String? = nil,
+        quicPort: UInt16? = nil,
+        tcpPort: UInt16? = nil,
+        discoverable: Bool? = nil,
+        backgroundEnabled: Bool? = nil
+    ) {
+        configLock.lock()
+        if let deviceName { cachedDeviceName = deviceName }
+        if let quicPort { cachedQuicPort = quicPort }
+        if let tcpPort { cachedTcpPort = tcpPort }
+        if let discoverable { cachedDiscoverable = discoverable }
+        if let backgroundEnabled { backgroundBleEnabled = backgroundEnabled }
+        configLock.unlock()
+
+        if let discoverable, peripheral?.state == .poweredOn {
+            DispatchQueue.main.async {
+                if discoverable && self.gattServiceRegistered {
+                    self.advertiseBleBeacon()
+                } else {
+                    self.peripheral?.stopAdvertising()
+                }
+            }
+        }
+    }
+
+    private func snapshotConfig() -> (name: String, quicPort: UInt16, tcpPort: UInt16, discoverable: Bool, background: Bool) {
+        configLock.lock()
+        defer { configLock.unlock() }
+        return (cachedDeviceName, cachedQuicPort, cachedTcpPort, cachedDiscoverable, backgroundBleEnabled)
+    }
+
     public func startDiscovery() {
         refreshLocalIp()
         if central == nil {
-            central = CBCentralManager(delegate: self, queue: .main)
+            let opts: [String: Any] = [
+                CBCentralManagerOptionRestoreIdentifierKey: Self.bleCentralRestoreId,
+                CBCentralManagerOptionShowPowerAlertKey: false,
+            ]
+            central = CBCentralManager(delegate: self, queue: .main, options: opts)
         }
         if peripheral == nil {
-            peripheral = CBPeripheralManager(delegate: self, queue: .main)
+            let opts: [String: Any] = [
+                CBPeripheralManagerOptionRestoreIdentifierKey: Self.blePeripheralRestoreId,
+                CBPeripheralManagerOptionShowPowerAlertKey: false,
+            ]
+            peripheral = CBPeripheralManager(delegate: self, queue: .main, options: opts)
         }
         startBonjourBrowser()
         startUdpDiscoveryLoop()
@@ -204,9 +246,30 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
     public func refreshDiscovery() {
         refreshLocalIp()
         browser?.cancel()
+        browser = nil
         startBonjourBrowser()
-        sendUdpAnnounceOnce()
-        if peripheral?.state == .poweredOn {
+        udpQueue.async { [weak self] in
+            self?.sendUdpAnnounceOnce()
+        }
+        if let p = peripheral, p.state == .poweredOn, gattServiceRegistered {
+            advertiseBleBeacon()
+        }
+    }
+
+    public func pauseNetworkSocketsForBackground() {
+        browser?.cancel()
+        browser = nil
+        stopUdpLoopOnly()
+    }
+
+    public func resumeNetworkSocketsFromBackground() {
+        refreshLocalIp()
+        startBonjourBrowser()
+        startUdpDiscoveryLoop()
+        if let c = central, c.state == .poweredOn {
+            c.scanForPeripherals(withServices: [Self.xshareServiceUUID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        }
+        if let p = peripheral, p.state == .poweredOn, gattServiceRegistered, snapshotConfig().discoverable {
             advertiseBleBeacon()
         }
     }
@@ -214,13 +277,25 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
     public func stop() {
         browser?.cancel()
         browser = nil
-        udpRunning = false
-        if udpFd >= 0 {
-            close(udpFd)
-            udpFd = -1
-        }
+        stopUdpLoopOnly()
         central?.stopScan()
-        peripheral?.stopAdvertising()
+        if peripheral?.state == .poweredOn {
+            peripheral?.stopAdvertising()
+        }
+    }
+
+    private func stopUdpLoopOnly() {
+        udpLock.lock()
+        udpRunning = false
+        announceWorkItem?.cancel()
+        announceWorkItem = nil
+        let fd = udpFd
+        udpFd = -1
+        udpLock.unlock()
+        if fd >= 0 {
+            Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
+        }
     }
 
     public func isSelfPeer(deviceId: Data, deviceIdHex: String, host: String, quicPort: UInt16 = 0, tcpPort: UInt16 = 0) -> Bool {
@@ -232,8 +307,9 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
         }
         let cleanHost = host.components(separatedBy: "%").first ?? host
         let localIps = Self.allLocalAddresses()
+        let cfg = snapshotConfig()
         let isLocalHost = localIps.contains(cleanHost) || cleanHost == "127.0.0.1" || cleanHost == "::1" || cleanHost == "localhost"
-        let isOwnPort = (quicPort > 0 && quicPort == quicPortProvider()) || (tcpPort > 0 && tcpPort == tcpPortProvider()) || (quicPort == 0 && tcpPort == 0)
+        let isOwnPort = (quicPort > 0 && quicPort == cfg.quicPort) || (tcpPort > 0 && tcpPort == cfg.tcpPort) || (quicPort == 0 && tcpPort == 0)
         return isLocalHost && isOwnPort
     }
 
@@ -319,7 +395,7 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
         let br = NWBrowser(for: .bonjour(type: "_xshare._tcp", domain: "local."), using: params)
         br.browseResultsChangedHandler = { [weak self] results, _ in
             guard let self else { return }
-            let myName = self.deviceNameProvider()
+            let myName = self.snapshotConfig().name
             for res in results {
                 if case let .service(name, _, _, _) = res.endpoint {
                     if name == myName { continue }
@@ -327,6 +403,7 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
                 }
             }
         }
+        br.stateUpdateHandler = { _ in }
         br.start(queue: .main)
         browser = br
     }
@@ -351,19 +428,32 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
 
     // MARK: - UDP Discovery (XSP 48554)
     private func startUdpDiscoveryLoop() {
-        guard !udpRunning else { return }
+        udpLock.lock()
+        if udpRunning {
+            udpLock.unlock()
+            return
+        }
         udpRunning = true
+        udpLock.unlock()
 
         udpQueue.async { [weak self] in
             guard let self else { return }
             let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-            guard fd >= 0 else { return }
-            self.udpFd = fd
+            guard fd >= 0 else {
+                self.udpLock.lock()
+                self.udpRunning = false
+                self.udpLock.unlock()
+                return
+            }
 
             var yes: Int32 = 1
             setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+            var tv = timeval(tv_sec: 2, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
             var addr = sockaddr_in()
             addr.sin_family = sa_family_t(AF_INET)
@@ -376,8 +466,10 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
                 }
             }
             guard bindOk == 0 else {
-                close(fd)
-                self.udpFd = -1
+                Darwin.close(fd)
+                self.udpLock.lock()
+                self.udpRunning = false
+                self.udpLock.unlock()
                 return
             }
 
@@ -386,15 +478,24 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
             mreq.imr_interface.s_addr = INADDR_ANY.bigEndian
             setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, socklen_t(MemoryLayout<ip_mreq>.size))
 
-            DispatchQueue.global(qos: .utility).async { [weak self] in
-                while self?.udpRunning == true {
-                    self?.sendUdpAnnounceOnce()
-                    Thread.sleep(forTimeInterval: 3.0)
-                }
+            self.udpLock.lock()
+            if !self.udpRunning {
+                self.udpLock.unlock()
+                Darwin.close(fd)
+                return
             }
+            self.udpFd = fd
+            self.udpLock.unlock()
+
+            self.scheduleNextAnnounce()
 
             var buf = [UInt8](repeating: 0, count: 4096)
-            while self.udpRunning {
+            while true {
+                self.udpLock.lock()
+                let keepGoing = self.udpRunning && self.udpFd == fd
+                self.udpLock.unlock()
+                if !keepGoing { break }
+
                 var srcAddr = sockaddr_in()
                 var srcLen = socklen_t(MemoryLayout<sockaddr_in>.size)
                 let n = withUnsafeMutablePointer(to: &srcAddr) {
@@ -402,15 +503,29 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
                         recvfrom(fd, &buf, buf.count, 0, $0, &srcLen)
                     }
                 }
-                if n <= 0 { continue }
+                if n < 0 {
+                    let err = errno
+                    if err == EAGAIN || err == EWOULDBLOCK || err == EINTR {
+                        continue
+                    }
+                    if err == EBADF || err == ENOTSOCK {
+                        break
+                    }
+                    usleep(150_000)
+                    continue
+                }
+                if n == 0 {
+                    usleep(50_000)
+                    continue
+                }
+
                 let data = Data(buf[0..<n])
                 guard let frame = try? XspFrame.decode(data),
                       frame.header.senderDeviceId != self.identity.deviceId else { continue }
 
                 if frame.header.msgType == .discoveryAnnounce,
                    let ann = try? XspCodec.decodeDiscoveryAnnounce(frame.payload) {
-                    let ipCStr = inet_ntoa(srcAddr.sin_addr)
-                    let ipStr = ipCStr.map { String(cString: $0) } ?? ""
+                    let ipStr = Self.ipv4String(from: srcAddr.sin_addr)
                     guard !ipStr.isEmpty else { continue }
                     let peer = DiscoveredPeer(
                         deviceId: frame.header.senderDeviceId,
@@ -437,17 +552,43 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
         }
     }
 
+    private func scheduleNextAnnounce() {
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.udpLock.lock()
+            let active = self.udpRunning && self.udpFd >= 0
+            self.udpLock.unlock()
+            guard active else { return }
+            self.sendUdpAnnounceOnce()
+            self.scheduleNextAnnounce()
+        }
+        udpLock.lock()
+        announceWorkItem = item
+        let active = udpRunning
+        udpLock.unlock()
+        if active {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3.0, execute: item)
+        }
+    }
+
     public func sendUdpAnnounceOnce() {
-        guard isDiscoverableProvider(), udpFd >= 0 else { return }
+        let cfg = snapshotConfig()
+        guard cfg.discoverable else { return }
+
+        udpLock.lock()
+        let fd = udpFd
+        udpLock.unlock()
+        guard fd >= 0 else { return }
+
         let payload = DiscoveryAnnouncePayload(
             osType: .iOS,
             transportMask: XspConstants.transportQuicLan | XspConstants.transportTcpTls | XspConstants.transportBle,
-            quicPort: quicPortProvider(),
-            tcpPort: tcpPortProvider(),
+            quicPort: cfg.quicPort,
+            tcpPort: cfg.tcpPort,
             maxStreams: 8,
             maxChunkSize: XspConstants.defaultChunkSize,
             ed25519Pubkey: identity.publicKey32,
-            deviceName: deviceNameProvider(),
+            deviceName: cfg.name,
             deviceModel: deviceModelName
         )
         guard let encodedPayload = try? XspCodec.encodeDiscoveryAnnounce(payload) else { return }
@@ -474,7 +615,7 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
                 guard let base = rawBuf.baseAddress else { return }
                 withUnsafePointer(to: &dest) {
                     $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                        _ = sendto(udpFd, base, packet.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                        _ = sendto(fd, base, packet.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
                     }
                 }
             }
@@ -502,12 +643,28 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
         }
     }
 
-    // MARK: - CoreBluetooth
+    // MARK: - CoreBluetooth Central + State Restoration
+    public func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        if let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] {
+            for p in peripherals {
+                p.delegate = self
+                discoveredPeripherals[p.identifier.uuidString] = p
+            }
+        }
+    }
+
     public func centralManagerDidUpdateState(_ central: CBCentralManager) {
         bleAvailable = (central.state == .poweredOn)
-        bleStateText = bleAvailable ? "BLE Active" : "BLE Off / Unavailable"
-        if bleAvailable {
+        switch central.state {
+        case .poweredOn:
+            bleStateText = "BLE Active (Background Ready)"
             central.scanForPeripherals(withServices: [Self.xshareServiceUUID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        case .unauthorized:
+            bleStateText = "Bluetooth Permission Needed"
+        case .poweredOff:
+            bleStateText = "Bluetooth Off"
+        default:
+            bleStateText = "BLE Off / Unavailable"
         }
     }
 
@@ -519,11 +676,11 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
         if let serviceDict = advertisementData[CBAdvertisementDataServiceDataKey] as? [CBUUID: Data],
            let raw = serviceDict[Self.xshareServiceUUID],
            raw.count == 20,
-           raw[0] == 0x58, raw[1] == 0x53, raw[2] == 0x10 {
-            let os = XspOsType(rawValue: raw[3]) ?? .unknown
-            let prefix = raw[4..<12]
+           raw[raw.startIndex] == 0x58, raw[raw.startIndex + 1] == 0x53, raw[raw.startIndex + 2] == 0x10 {
+            let os = XspOsType(rawValue: raw[raw.startIndex + 3]) ?? .unknown
+            let prefix = Data(raw[(raw.startIndex + 4)..<(raw.startIndex + 12)])
             let port = raw.readUInt16BE(at: 13)
-            let ipBytes = raw[15..<19]
+            let ipBytes = Data(raw[(raw.startIndex + 15)..<(raw.startIndex + 19)])
             let hasIp = ipBytes.contains(where: { $0 != 0 }) && port > 0
             let host = hasIp ? ipBytes.map(String.init).joined(separator: ".") : "ble://\(periphUUID)"
             let fullId = prefix.padded(to: 16)
@@ -552,7 +709,6 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
             return
         }
 
-        // Other iPhones/iPads advertise ServiceUUID + LocalName without ServiceData.
         let advertisedUuids = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
         guard advertisedUuids.contains(Self.xshareServiceUUID) else { return }
         let digest = SHA256.hash(data: Data("BLE:\(periphUUID)".utf8))
@@ -694,12 +850,28 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
         periph.writeValue(next, for: rx, type: .withResponse)
     }
 
-    public func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
-        if peripheral.state == .poweredOn {
-            setupGattServiceIfNeeded(peripheral)
-            if isDiscoverableProvider() {
-                advertiseBleBeacon()
+    // MARK: - CoreBluetooth Peripheral + State Restoration
+    public func peripheralManager(_ peripheral: CBPeripheralManager, willRestoreState dict: [String: Any]) {
+        if let services = dict[CBPeripheralManagerRestoredStateServicesKey] as? [CBMutableService],
+           let svc = services.first(where: { $0.uuid == Self.xshareServiceUUID }) {
+            gattServiceAdded = true
+            gattServiceRegistered = true
+            for ch in svc.characteristics ?? [] {
+                if let mutable = ch as? CBMutableCharacteristic {
+                    if mutable.uuid == Self.xshareRxCharUUID { serverRxChar = mutable }
+                    else if mutable.uuid == Self.xshareTxCharUUID { serverTxChar = mutable }
+                    else if mutable.uuid == Self.xshareInfoCharUUID { serverInfoChar = mutable }
+                }
             }
+        }
+    }
+
+    public func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
+        guard peripheral.state == .poweredOn else { return }
+        if !gattServiceAdded {
+            setupGattServiceIfNeeded(peripheral)
+        } else if gattServiceRegistered && snapshotConfig().discoverable {
+            advertiseBleBeacon()
         }
     }
 
@@ -715,6 +887,25 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
         serverInfoChar = info
         gattServiceAdded = true
         pm.add(service)
+    }
+
+    public func peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService, error: Error?) {
+        guard error == nil else {
+            gattServiceAdded = false
+            return
+        }
+        gattServiceRegistered = true
+        if peripheral.state == .poweredOn && snapshotConfig().discoverable {
+            advertiseBleBeacon()
+        }
+    }
+
+    public func peripheralManagerDidStartAdvertising(_ peripheral: CBPeripheralManager, error: Error?) {
+        if let error {
+            DispatchQueue.main.async {
+                self.hotspotNotice = "BLE advertising notice: \(error.localizedDescription)"
+            }
+        }
     }
 
     public func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
@@ -790,7 +981,8 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
     }
 
     private func flushServerNotifyQueue(centralId: String) {
-        guard let pm = peripheral, let tx = serverTxChar,
+        guard let pm = peripheral, pm.state == .poweredOn,
+              let tx = serverTxChar,
               let central = subscribedCentrals[centralId],
               var q = serverNotifyQueues[centralId] else { return }
         while !q.isEmpty {
@@ -803,24 +995,29 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
     }
 
     private func buildInfoCharacteristicData() -> Data {
+        let cfg = snapshotConfig()
         var out = Data([0x58, 0x53, 0x10, XspOsType.iOS.rawValue])
         out.append(identity.deviceId.prefix(16).padded(to: 16))
-        out.appendBE(quicPortProvider())
+        out.appendBE(cfg.quicPort)
         let parts = Self.primaryWifiAddressAndBroadcast()?.ip.split(separator: ".").compactMap { UInt8($0) } ?? [0, 0, 0, 0]
         if parts.count == 4 { out.append(contentsOf: parts) }
         else { out.append(Data(repeating: 0, count: 4)) }
-        let nameData = Data(deviceNameProvider().utf8)
+        let nameData = Data(cfg.name.utf8)
         out.appendBE(UInt16(min(nameData.count, 128)))
         out.append(nameData.prefix(128))
         return out
     }
 
     private func advertiseBleBeacon() {
-        peripheral?.stopAdvertising()
-        guard isDiscoverableProvider() else { return }
-        peripheral?.startAdvertising([
+        guard let pm = peripheral, pm.state == .poweredOn else { return }
+        if pm.isAdvertising {
+            pm.stopAdvertising()
+        }
+        let cfg = snapshotConfig()
+        guard cfg.discoverable else { return }
+        pm.startAdvertising([
             CBAdvertisementDataServiceUUIDsKey: [Self.xshareServiceUUID],
-            CBAdvertisementDataLocalNameKey: String(deviceNameProvider().prefix(18)),
+            CBAdvertisementDataLocalNameKey: String(cfg.name.prefix(18)),
         ])
     }
 
@@ -843,6 +1040,15 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
         }
     }
 
+    private static func ipv4String(from addr: in_addr) -> String {
+        var copy = addr
+        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        guard inet_ntop(AF_INET, &copy, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else {
+            return ""
+        }
+        return String(cString: buf)
+    }
+
     private static func allLocalAddresses() -> Set<String> {
         var ips: Set<String> = ["127.0.0.1", "::1", "localhost"]
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
@@ -854,7 +1060,8 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
                 let family = Int32(sa.pointee.sa_family)
                 if family == AF_INET {
                     let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
-                    ips.insert(String(cString: inet_ntoa(sin.sin_addr)))
+                    let ip = ipv4String(from: sin.sin_addr)
+                    if !ip.isEmpty { ips.insert(ip) }
                 } else if family == AF_INET6 {
                     var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                     let ok = getnameinfo(sa, socklen_t(sa.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST)
@@ -894,12 +1101,17 @@ public final class AppleWirelessCoordinator: NSObject, ObservableObject, CBCentr
                 let name = String(cString: cur.pointee.ifa_name)
                 if name.hasPrefix("en") || name.hasPrefix("bridge") {
                     let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
-                    let ip = String(cString: inet_ntoa(sin.sin_addr))
+                    let ip = ipv4String(from: sin.sin_addr)
+                    guard !ip.isEmpty else {
+                        ptr = cur.pointee.ifa_next
+                        continue
+                    }
                     var bcastIp = ip
                     if let maskSa = cur.pointee.ifa_netmask {
                         let maskSin = maskSa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
                         let bAddr = in_addr(s_addr: sin.sin_addr.s_addr | ~maskSin.sin_addr.s_addr)
-                        bcastIp = String(cString: inet_ntoa(bAddr))
+                        let computed = ipv4String(from: bAddr)
+                        if !computed.isEmpty { bcastIp = computed }
                     }
                     return (ip, bcastIp)
                 }

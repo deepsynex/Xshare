@@ -19,15 +19,42 @@ public enum TlsIdentityBuilder {
     }
 
     private static func fetchIdentityFromKeychain() -> SecIdentity? {
-        let query: [String: Any] = [
+        let labeledQuery: [String: Any] = [
             kSecClass as String: kSecClassIdentity,
             kSecAttrLabel as String: certLabel,
             kSecReturnRef as String: true,
         ]
         var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess, let raw = item, CFGetTypeID(raw) == SecIdentityGetTypeID() else { return nil }
-        return (raw as! SecIdentity)
+        if SecItemCopyMatching(labeledQuery as CFDictionary, &item) == errSecSuccess,
+           let raw = item,
+           CFGetTypeID(raw) == SecIdentityGetTypeID() {
+            return (raw as! SecIdentity)
+        }
+
+        // Fallback on real iOS hardware when Keychain stores identity without propagating kSecAttrLabel onto SecIdentity
+        let allQuery: [String: Any] = [
+            kSecClass as String: kSecClassIdentity,
+            kSecReturnRef as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+        ]
+        var allItems: CFTypeRef?
+        guard SecItemCopyMatching(allQuery as CFDictionary, &allItems) == errSecSuccess,
+              let list = allItems as? [Any] else {
+            return nil
+        }
+        for entry in list {
+            let cf = entry as CFTypeRef
+            guard CFGetTypeID(cf) == SecIdentityGetTypeID() else { continue }
+            let identity = (cf as! SecIdentity)
+            var cert: SecCertificate?
+            if SecIdentityCopyCertificate(identity, &cert) == errSecSuccess, let cert {
+                let summary = (SecCertificateCopySubjectSummary(cert) as String?) ?? ""
+                if summary == "XShare" {
+                    return identity
+                }
+            }
+        }
+        return nil
     }
 
     private static func createAndStoreIdentity() -> Bool {
@@ -44,6 +71,7 @@ public enum TlsIdentityBuilder {
         }
 
         let spkiPub = Data(x963.prefix(65))
+        let pubDigest = Data(Insecure.SHA1.hash(data: spkiPub))
         guard let certDer = try? buildSelfSignedCertDer(signingKey: p256, uncompressedPub65: spkiPub),
               let secCert = SecCertificateCreateWithData(nil, certDer as CFData) else {
             return false
@@ -52,11 +80,14 @@ public enum TlsIdentityBuilder {
         let keyQuery: [String: Any] = [
             kSecClass as String: kSecClassKey,
             kSecAttrApplicationTag as String: keyTag,
+            kSecAttrApplicationLabel as String: pubDigest,
+            kSecAttrLabel as String: certLabel,
             kSecValueRef as String: secKey,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
         SecItemDelete([kSecClass as String: kSecClassKey, kSecAttrApplicationTag as String: keyTag] as CFDictionary)
-        guard SecItemAdd(keyQuery as CFDictionary, nil) == errSecSuccess else { return false }
+        let keyStatus = SecItemAdd(keyQuery as CFDictionary, nil)
+        guard keyStatus == errSecSuccess || keyStatus == errSecDuplicateItem else { return false }
 
         let certQuery: [String: Any] = [
             kSecClass as String: kSecClassCertificate,
@@ -65,7 +96,8 @@ public enum TlsIdentityBuilder {
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
         SecItemDelete([kSecClass as String: kSecClassCertificate, kSecAttrLabel as String: certLabel] as CFDictionary)
-        return SecItemAdd(certQuery as CFDictionary, nil) == errSecSuccess
+        let certStatus = SecItemAdd(certQuery as CFDictionary, nil)
+        return certStatus == errSecSuccess || certStatus == errSecDuplicateItem
     }
 
     private static func buildSelfSignedCertDer(signingKey: P256.Signing.PrivateKey, uncompressedPub65: Data) throws -> Data {
