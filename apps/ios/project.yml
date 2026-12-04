@@ -19,6 +19,7 @@ targets:
       base:
         PRODUCT_NAME: XShare
         PRODUCT_BUNDLE_IDENTIFIER: com.xshare.ios
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
   XShareTests:

@@ -8,12 +8,86 @@
             <ResourceDictionary.MergedDictionaries>
                 <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
             </ResourceDictionary.MergedDictionaries>
-            <SolidColorBrush x:Key="XShareBgBrush" Color="#0A0D16" />
-            <SolidColorBrush x:Key="XShareCardBrush" Color="#131826" />
-            <LinearGradientBrush x:Key="XShareAccentGradient" StartPoint="0,0" EndPoint="1,1">
-                <GradientStop Color="#3B82F6" Offset="0.0" />
-                <GradientStop Color="#8B5CF6" Offset="1.0" />
+
+            <!-- Deep Midnight Navy Gloss Palette matching desktop design -->
+            <SolidColorBrush x:Key="XShareBgBrush" Color="#040B1F" />
+            <SolidColorBrush x:Key="XShareSidebarBrush" Color="#08122B" />
+            <SolidColorBrush x:Key="XShareCardBrush" Color="#0B1633" />
+            <SolidColorBrush x:Key="XShareCardElevatedBrush" Color="#0F1D40" />
+            <SolidColorBrush x:Key="XShareCardBorderBrush" Color="#1B2E5E" />
+            <SolidColorBrush x:Key="XShareMutedTextBrush" Color="#8EA4CE" />
+            <SolidColorBrush x:Key="XShareAccentBlueBrush" Color="#1E90FF" />
+            <SolidColorBrush x:Key="XShareAccentCyanBrush" Color="#38BDF8" />
+            <SolidColorBrush x:Key="XShareAccentPurpleBrush" Color="#8B5CF6" />
+            <SolidColorBrush x:Key="XShareOnlineGreenBrush" Color="#22C55E" />
+
+            <LinearGradientBrush x:Key="XShareWindowBgGradient" StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#040B1F" Offset="0.0" />
+                <GradientStop Color="#09183F" Offset="0.45" />
+                <GradientStop Color="#050B1C" Offset="1.0" />
             </LinearGradientBrush>
+
+            <LinearGradientBrush x:Key="XShareSidebarGradient" StartPoint="0,0" EndPoint="0.4,1">
+                <GradientStop Color="#091430" Offset="0.0" />
+                <GradientStop Color="#071026" Offset="0.65" />
+                <GradientStop Color="#0A1942" Offset="1.0" />
+            </LinearGradientBrush>
+
+            <LinearGradientBrush x:Key="XShareNavActiveGradient" StartPoint="0,0" EndPoint="1,0">
+                <GradientStop Color="#1668FF" Offset="0.0" />
+                <GradientStop Color="#0EA5E9" Offset="1.0" />
+            </LinearGradientBrush>
+
+            <LinearGradientBrush x:Key="XShareHeroGradient" StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#0A183D" Offset="0.0" />
+                <GradientStop Color="#0D286B" Offset="0.55" />
+                <GradientStop Color="#13378C" Offset="1.0" />
+            </LinearGradientBrush>
+
+            <LinearGradientBrush x:Key="XShareSendGradient" StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#1FA4FF" Offset="0.0" />
+                <GradientStop Color="#005EFF" Offset="1.0" />
+            </LinearGradientBrush>
+
+            <LinearGradientBrush x:Key="XShareReceiveGradient" StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#A259FF" Offset="0.0" />
+                <GradientStop Color="#5A42F3" Offset="1.0" />
+            </LinearGradientBrush>
+
+            <LinearGradientBrush x:Key="XShareAccentGradient" StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#1FA4FF" Offset="0.0" />
+                <GradientStop Color="#7C3AED" Offset="1.0" />
+            </LinearGradientBrush>
+
+            <LinearGradientBrush x:Key="XShareLogoGradient" StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#38BDF8" Offset="0.0" />
+                <GradientStop Color="#2563EB" Offset="0.5" />
+                <GradientStop Color="#7C3AED" Offset="1.0" />
+            </LinearGradientBrush>
+
+            <!-- Subtle dark button style -->
+            <Style x:Key="DarkPillButtonStyle" TargetType="Button">
+                <Setter Property="Background" Value="#14224A" />
+                <Setter Property="Foreground" Value="#E2ECFF" />
+                <Setter Property="BorderBrush" Value="#253B73" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="CornerRadius" Value="16" />
+                <Setter Property="Padding" Value="16,6" />
+                <Setter Property="FontWeight" Value="SemiBold" />
+            </Style>
+
+            <Style x:Key="NavPillButtonStyle" TargetType="Button">
+                <Setter Property="HorizontalAlignment" Value="Stretch" />
+                <Setter Property="HorizontalContentAlignment" Value="Left" />
+                <Setter Property="Height" Value="42" />
+                <Setter Property="CornerRadius" Value="11" />
+                <Setter Property="Padding" Value="14,0" />
+                <Setter Property="BorderThickness" Value="0" />
+                <Setter Property="Foreground" Value="#CBD8F6" />
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="FontSize" Value="14" />
+                <Setter Property="FontWeight" Value="Medium" />
+            </Style>
         </ResourceDictionary>
     </Application.Resources>
 </Application>

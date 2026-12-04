@@ -2,284 +2,912 @@
     x:Class="XShare.Windows.App.MainWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    Title="XShare — Universal Wireless Sharing">
+    Title="xShare">
 
-    <Grid Background="{StaticResource XShareBgBrush}" AllowDrop="True" DragOver="Root_DragOver" Drop="Root_Drop">
-        <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="230" />
-            <ColumnDefinition Width="*" />
-        </Grid.ColumnDefinitions>
+    <Grid Background="{StaticResource XShareWindowBgGradient}">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="38" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
 
-        <!-- Clean 4-Step Sidebar -->
-        <Grid Grid.Column="0" Background="{StaticResource XShareCardBrush}" Padding="16">
-            <Grid.RowDefinitions>
-                <RowDefinition Height="Auto" />
-                <RowDefinition Height="*" />
-                <RowDefinition Height="Auto" />
-            </Grid.RowDefinitions>
-
-            <Border Grid.Row="0" CornerRadius="16" Padding="16" Background="{StaticResource XShareAccentGradient}" Margin="0,0,0,18">
-                <StackPanel Spacing="4">
-                    <TextBlock Text="XShare" FontSize="24" FontWeight="Bold" Foreground="White" />
-                    <TextBlock Text="1-to-1 Wireless Sharing" FontSize="12" Foreground="#E2E8F0" />
-                    <TextBlock x:Name="DeviceStatusText" Text="Starting..." FontSize="11" Foreground="#F8FAFC" TextWrapping="Wrap" Margin="0,6,0,0" />
-                </StackPanel>
-            </Border>
-
-            <StackPanel Grid.Row="1" Spacing="8">
-                <Button x:Name="BtnNavConnect" Content="1. Connect Device" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Padding="14,12" CornerRadius="10" Click="NavConnect_Click" />
-                <Button x:Name="BtnNavShare" Content="2. Share Files" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Padding="14,12" CornerRadius="10" Click="NavShare_Click" />
-                <Button x:Name="BtnNavHistory" Content="History" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Padding="14,12" CornerRadius="10" Click="NavHistory_Click" />
-                <Button x:Name="BtnNavSettings" Content="Settings" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Padding="14,12" CornerRadius="10" Click="NavSettings_Click" />
-            </StackPanel>
-
-            <Border Grid.Row="2" Background="#1C2338" CornerRadius="12" Padding="12" Margin="0,12,0,0">
-                <StackPanel Spacing="2">
-                    <TextBlock Text="XSP v1.0 Encrypted" FontSize="12" FontWeight="SemiBold" Foreground="#38BDF8" />
-                    <TextBlock Text="QUIC / TLS 1.3 • SHA-256" FontSize="11" Foreground="#94A3B8" />
-                </StackPanel>
-            </Border>
+        <!-- Ambient glowing neon highlights in corners matching desktop mockup -->
+        <Grid Grid.Row="0" Grid.RowSpan="2" IsHitTestVisible="False">
+            <Ellipse HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="-140,0,0,-140" Width="460" Height="360" Opacity="0.30">
+                <Ellipse.Fill>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                        <GradientStop Color="#2563EB" Offset="0.0" />
+                        <GradientStop Color="#7C3AED" Offset="0.6" />
+                        <GradientStop Color="#00040B1F" Offset="1.0" />
+                    </LinearGradientBrush>
+                </Ellipse.Fill>
+            </Ellipse>
+            <Ellipse HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-100,-120,0" Width="520" Height="380" Opacity="0.22">
+                <Ellipse.Fill>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                        <GradientStop Color="#38BDF8" Offset="0.0" />
+                        <GradientStop Color="#6366F1" Offset="0.55" />
+                        <GradientStop Color="#00040B1F" Offset="1.0" />
+                    </LinearGradientBrush>
+                </Ellipse.Fill>
+            </Ellipse>
         </Grid>
 
-        <!-- Main Workspace -->
-        <Grid Grid.Column="1" Padding="26">
-            <Grid.RowDefinitions>
-                <RowDefinition Height="Auto" />
-                <RowDefinition Height="Auto" />
-                <RowDefinition Height="*" />
-            </Grid.RowDefinitions>
-
-            <!-- Top Title -->
-            <StackPanel Grid.Row="0" Margin="0,0,0,14" Spacing="4">
-                <TextBlock x:Name="SectionTitle" Text="1. Connect to a Nearby Device" FontSize="26" FontWeight="Bold" Foreground="#F8FAFC" />
-                <TextBlock x:Name="BannerText" Text="Initializing XSP wireless engine..." FontSize="13" Foreground="#94A3B8" TextWrapping="Wrap" />
+        <!-- Custom Dark Title Bar -->
+        <Grid x:Name="CustomTitleBar" Grid.Row="0" Background="#B3060D21" Padding="14,0">
+            <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
+                <Image x:Name="TitleBarLogoImg" Width="19" Height="19" VerticalAlignment="Center" />
+                <TextBlock Text="xShare" FontSize="13" FontWeight="SemiBold" Foreground="#F1F5FF" VerticalAlignment="Center" />
             </StackPanel>
+        </Grid>
 
-            <!-- Always-Visible Single Connection Bar -->
-            <Border Grid.Row="1" x:Name="ConnectionBannerCard" Background="#162033" CornerRadius="14" Padding="16" Margin="0,0,0,18" BorderBrush="#334155" BorderThickness="1">
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <StackPanel Grid.Column="0" Spacing="3" VerticalAlignment="Center">
-                        <TextBlock x:Name="ConnectionStateTitle" Text="Not Connected — Step 1: Pick a device below to connect" FontSize="15" FontWeight="SemiBold" Foreground="#F8FAFC" />
-                        <TextBlock x:Name="ConnectionStateSub" Text="Only external devices are listed. Your own PC is hidden from discovery." FontSize="12" Foreground="#94A3B8" TextWrapping="Wrap" />
+        <!-- Main Desktop Shell: Left Sidebar + Right Content -->
+        <Grid Grid.Row="1">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="224" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <!-- Left Glossy Sidebar -->
+            <Border Grid.Column="0"
+                    Background="{StaticResource XShareSidebarGradient}"
+                    BorderBrush="#1A2C5A"
+                    BorderThickness="0,1,1,0">
+                <Grid Padding="14,18,14,16">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <!-- App Brand Header -->
+                    <StackPanel Grid.Row="0" HorizontalAlignment="Center" Spacing="8" Margin="0,4,0,22">
+                        <Border Width="60" Height="60" CornerRadius="16" BorderBrush="#2A468A" BorderThickness="1">
+                            <Image x:Name="SidebarLogoImg" Width="58" Height="58" Stretch="UniformToFill" />
+                        </Border>
+                        <TextBlock Text="xShare" FontSize="22" FontWeight="Bold" Foreground="White" HorizontalAlignment="Center" />
                     </StackPanel>
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                        <Button x:Name="BannerGoShareBtn" Content="Open Share Workspace" Visibility="Collapsed" Click="NavShare_Click" Padding="14,8" CornerRadius="10" Background="#3B82F6" Foreground="White" />
-                        <Button x:Name="BannerDisconnectBtn" Content="Disconnect" Visibility="Collapsed" Click="Disconnect_Click" Padding="14,8" CornerRadius="10" Background="#EF4444" Foreground="White" />
-                    </StackPanel>
+
+                    <!-- Primary Navigation Items -->
+                    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                        <StackPanel Spacing="6">
+                            <Button x:Name="BtnNavHome" Style="{StaticResource NavPillButtonStyle}" Background="{StaticResource XShareNavActiveGradient}" Foreground="White" Click="NavHome_Click">
+                                <StackPanel Orientation="Horizontal" Spacing="12">
+                                    <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE80F;" FontSize="15" />
+                                    <TextBlock Text="Home" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+
+                            <Button x:Name="BtnNavSend" Style="{StaticResource NavPillButtonStyle}" Click="NavSend_Click">
+                                <StackPanel Orientation="Horizontal" Spacing="12">
+                                    <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE724;" FontSize="15" />
+                                    <TextBlock Text="Send Files" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+
+                            <Button x:Name="BtnNavReceive" Style="{StaticResource NavPillButtonStyle}" Click="NavReceive_Click">
+                                <StackPanel Orientation="Horizontal" Spacing="12">
+                                    <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE896;" FontSize="15" />
+                                    <TextBlock Text="Receive Files" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+
+                            <Button x:Name="BtnNavTransfers" Style="{StaticResource NavPillButtonStyle}" Click="NavTransfers_Click">
+                                <StackPanel Orientation="Horizontal" Spacing="12">
+                                    <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE81C;" FontSize="15" />
+                                    <TextBlock Text="Transfers" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+
+                            <Button x:Name="BtnNavDevices" Style="{StaticResource NavPillButtonStyle}" Click="NavDevices_Click">
+                                <StackPanel Orientation="Horizontal" Spacing="12">
+                                    <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="15" />
+                                    <TextBlock Text="Devices" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+
+                            <Button x:Name="BtnNavFiles" Style="{StaticResource NavPillButtonStyle}" Click="NavFiles_Click">
+                                <StackPanel Orientation="Horizontal" Spacing="12">
+                                    <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE8B7;" FontSize="15" />
+                                    <TextBlock Text="Files" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+
+                            <Button x:Name="BtnNavSettings" Style="{StaticResource NavPillButtonStyle}" Click="NavSettings_Click">
+                                <StackPanel Orientation="Horizontal" Spacing="12">
+                                    <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE713;" FontSize="15" />
+                                    <TextBlock Text="Settings" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
+                    </ScrollViewer>
+
+                    <!-- Bottom Privacy Card -->
+                    <Border Grid.Row="2"
+                            Margin="0,14,0,0"
+                            Padding="12"
+                            CornerRadius="14"
+                            Background="#B80C1734"
+                            BorderBrush="#22386E"
+                            BorderThickness="1">
+                        <Grid ColumnSpacing="10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Border Grid.Column="0" Width="32" Height="32" CornerRadius="16" Background="#162F66" VerticalAlignment="Center">
+                                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xEA18;" FontSize="15" Foreground="#38BDF8" />
+                            </Border>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
+                                <TextBlock Text="Secure &amp; Encrypted" FontSize="12" FontWeight="SemiBold" Foreground="White" />
+                                <TextBlock Text="Your privacy is our priority" FontSize="10.5" Foreground="{StaticResource XShareMutedTextBrush}" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Grid>
+                    </Border>
                 </Grid>
             </Border>
 
-            <ScrollViewer Grid.Row="2">
+            <!-- Right Workspace -->
+            <Border Grid.Column="1" BorderBrush="#1A2C5A" BorderThickness="0,1,0,0">
                 <Grid>
-                    <!-- STEP 1: DISCOVER & SINGLE CONNECT -->
-                    <StackPanel x:Name="ConnectView" Spacing="18" Visibility="Visible">
-                        <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="18">
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <StackPanel Grid.Column="0" Spacing="4">
-                                    <TextBlock x:Name="YourDeviceSummaryText" Text="Your Device: Windows PC" FontSize="16" FontWeight="SemiBold" Foreground="#F8FAFC" />
-                                    <TextBlock x:Name="YourEndpointSummaryText" Text="Scanning Wi-Fi &amp; Bluetooth for other XShare devices..." FontSize="12" Foreground="#38BDF8" TextWrapping="Wrap" />
-                                    <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,6,0,0" VerticalAlignment="Center">
-                                        <Border Background="#172554" BorderBrush="#3B82F6" BorderThickness="1" CornerRadius="8" Padding="12,5">
-                                            <TextBlock x:Name="YourPairPinText" Text="Pair PIN: ----" FontSize="15" FontWeight="Bold" Foreground="#93C5FD" CharacterSpacing="120" />
-                                        </Border>
-                                        <Button Content="New PIN" Padding="10,5" CornerRadius="8" Click="RegeneratePin_Click" />
-                                        <TextBlock Text="Share this 4-digit PIN with peers connecting to this PC" FontSize="11" Foreground="#94A3B8" VerticalAlignment="Center" TextWrapping="Wrap" />
-                                    </StackPanel>
-                                </StackPanel>
-                                <Button Grid.Column="1" Content="Refresh Devices" Padding="14,8" CornerRadius="10" VerticalAlignment="Center" Click="Refresh_Click" />
-                            </Grid>
-                        </Border>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
 
-                        <!-- Active Single Connection Card -->
-                        <Border x:Name="ActiveConnectionCard" Background="#0E2E26" BorderBrush="#10B981" BorderThickness="1.5" CornerRadius="16" Padding="20" Visibility="Collapsed">
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <StackPanel Grid.Column="0" Spacing="5">
-                                    <TextBlock x:Name="ActiveConnPeerName" Text="Connected to Device" FontSize="19" FontWeight="Bold" Foreground="#ECFDF5" />
-                                    <TextBlock x:Name="ActiveConnDetails" Text="" FontSize="13" Foreground="#A7F3D0" TextWrapping="Wrap" />
-                                    <TextBlock x:Name="ActiveConnSasText" Text="" FontSize="13" FontWeight="SemiBold" Foreground="#34D399" />
-                                </StackPanel>
-                                <StackPanel Grid.Column="1" Spacing="8" VerticalAlignment="Center">
-                                    <Button Content="2. Share Files with This Device →" Padding="16,10" CornerRadius="10" Background="#10B981" Foreground="White" Click="NavShare_Click" />
-                                    <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
-                                        <Button Content="Trust Device" Click="TrustConnectedPeer_Click" Padding="12,7" CornerRadius="8" />
-                                        <Button Content="Disconnect" Click="Disconnect_Click" Padding="12,7" CornerRadius="8" />
-                                    </StackPanel>
-                                </StackPanel>
-                            </Grid>
-                        </Border>
+                    <!-- Top Greeting & Status Header -->
+                    <Grid Grid.Row="0" Padding="28,16,28,12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
 
-                        <!-- Nearby External Devices -->
-                        <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="20">
-                            <StackPanel Spacing="12">
-                                <TextBlock x:Name="NearbyHeaderText" Text="Nearby Devices (0)" FontSize="18" FontWeight="SemiBold" />
-                                <TextBlock x:Name="NearbyEmptyHint" Text="No other XShare devices detected yet. Make sure XShare is open on your phone or second computer on the same Wi-Fi network, or connect directly by IP below." Foreground="#94A3B8" TextWrapping="Wrap" />
-                                <ListView x:Name="NearbyPeersList" SelectionMode="None" MaxHeight="300">
-                                    <ListView.ItemTemplate>
-                                        <DataTemplate>
-                                            <Border Background="#1B2235" CornerRadius="12" Padding="14" Margin="0,4">
+                        <StackPanel Grid.Column="0" Spacing="4">
+                            <TextBlock x:Name="GreetingText"
+                                       Text="Good afternoon, Deep"
+                                       FontSize="24"
+                                       FontWeight="Bold"
+                                       Foreground="White" />
+                            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <Ellipse x:Name="HeaderStatusDot" Width="8" Height="8" Fill="#22C55E" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="HeaderStatusText" Text="Ready to share" FontSize="13" Foreground="#B5C7E8" VerticalAlignment="Center" />
+                                </StackPanel>
+
+                                <Button x:Name="HeaderPinPillBtn"
+                                        Click="HeaderPinPill_Click"
+                                        Background="#132248"
+                                        BorderBrush="#27417D"
+                                        BorderThickness="1"
+                                        CornerRadius="12"
+                                        Padding="10,3">
+                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE72E;" FontSize="11" Foreground="#38BDF8" />
+                                        <TextBlock x:Name="HeaderPinText" Text="Pair PIN: 0000" FontSize="11.5" FontWeight="SemiBold" Foreground="#7DD3FC" />
+                                    </StackPanel>
+                                </Button>
+                            </StackPanel>
+                        </StackPanel>
+
+                        <!-- Right Bell + Avatar Initials Pill -->
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                            <Button x:Name="BellBtn"
+                                    Click="BellBtn_Click"
+                                    Width="38"
+                                    Height="38"
+                                    Padding="0"
+                                    CornerRadius="19"
+                                    Background="#111D3F"
+                                    BorderBrush="#22366B"
+                                    BorderThickness="1"
+                                    ToolTipService.ToolTip="Incoming transfers &amp; alerts">
+                                <Grid>
+                                    <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xEA8F;" FontSize="15" Foreground="#E2ECFF" />
+                                    <Ellipse x:Name="BellUnreadDot" Width="8" Height="8" Fill="#EF4444" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,6,6,0" Visibility="Collapsed" />
+                                </Grid>
+                            </Button>
+
+                            <Button x:Name="AvatarBtn"
+                                    Click="AvatarBtn_Click"
+                                    Height="38"
+                                    Padding="4,3,10,3"
+                                    CornerRadius="19"
+                                    Background="#111D3F"
+                                    BorderBrush="#22366B"
+                                    BorderThickness="1">
+                                <StackPanel Orientation="Horizontal" Spacing="7">
+                                    <Border Width="30" Height="30" CornerRadius="15" Background="{StaticResource XShareSendGradient}">
+                                        <TextBlock x:Name="AvatarInitialsText" Text="DP" FontSize="12" FontWeight="Bold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                    <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE70D;" FontSize="10" Foreground="#94A3B8" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- Scrollable Section Container -->
+                    <ScrollViewer Grid.Row="1" Padding="28,0,28,24">
+                        <Grid>
+                            <!-- ==================== 1. HOME DASHBOARD VIEW ==================== -->
+                            <StackPanel x:Name="HomeView" Spacing="18">
+
+                                <!-- Hero Banner matching mockup -->
+                                <Border Height="154"
+                                        CornerRadius="18"
+                                        Background="{StaticResource XShareHeroGradient}"
+                                        BorderBrush="#26438C"
+                                        BorderThickness="1">
+                                    <Grid>
+                                        <!-- Glossy wave highlights & Laptop + Phone vector illustration -->
+                                        <Canvas HorizontalAlignment="Right" Width="440" Height="154" IsHitTestVisible="False">
+                                            <Path Stroke="#38BDF8" Opacity="0.45" StrokeThickness="2"
+                                                  Data="M 10,126 C 120,145 250,110 440,56" />
+                                            <Path Stroke="#A855F7" Opacity="0.55" StrokeThickness="2.5"
+                                                  Data="M 0,136 C 145,148 280,104 440,86" />
+                                            <Path Stroke="#60A5FA" Opacity="0.25" StrokeThickness="1.5"
+                                                  Data="M 60,118 C 190,130 305,78 440,42" />
+
+                                            <!-- Vector Laptop -->
+                                            <Border Canvas.Left="118" Canvas.Top="24" Width="136" Height="88" CornerRadius="9" Background="#071333" BorderBrush="#60A5FA" BorderThickness="1.5">
+                                                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+                                                    <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE770;" FontSize="26" Foreground="#38BDF8" />
+                                                    <TextBlock Text="xShare" FontSize="10" FontWeight="SemiBold" Foreground="#93C5FD" HorizontalAlignment="Center" />
+                                                </StackPanel>
+                                            </Border>
+                                            <Border Canvas.Left="104" Canvas.Top="112" Width="164" Height="8" CornerRadius="4" Background="#6483C4" />
+
+                                            <!-- Wi-Fi signal arcs between laptop and phone -->
+                                            <Path Canvas.Left="262" Canvas.Top="44" Stroke="#7DD3FC" StrokeThickness="2.5" Data="M 4,14 A 16,16 0 0 1 28,14" />
+                                            <Path Canvas.Left="262" Canvas.Top="44" Stroke="#38BDF8" StrokeThickness="2.5" Data="M 9,20 A 9,9 0 0 1 23,20" />
+                                            <Ellipse Canvas.Left="275" Canvas.Top="68" Width="5" Height="5" Fill="#E0F2FE" />
+
+                                            <!-- Vector Phone -->
+                                            <Border Canvas.Left="304" Canvas.Top="20" Width="64" Height="102" CornerRadius="11" Background="#08153A" BorderBrush="#818CF8" BorderThickness="1.5">
+                                                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="2">
+                                                    <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE770;" FontSize="22" Foreground="#60A5FA" />
+                                                    <TextBlock Text="P2P" FontSize="8.5" FontWeight="Bold" Foreground="#C4B5FD" HorizontalAlignment="Center" />
+                                                </StackPanel>
+                                            </Border>
+                                        </Canvas>
+
+                                        <StackPanel VerticalAlignment="Center" Margin="26,0,340,0" Spacing="6">
+                                            <TextBlock Text="Share files across devices" FontSize="24" FontWeight="Bold" Foreground="White" TextWrapping="Wrap" />
+                                            <TextBlock Text="Fast. Secure. Anywhere." FontSize="14" Foreground="#BBD0FA" />
+                                            <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,6,0,0">
+                                                <Border Background="#CC071330" BorderBrush="#3366FF" BorderThickness="1" CornerRadius="10" Padding="10,4">
+                                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                                        <TextBlock Text="Your Pair PIN:" FontSize="12" Foreground="#9CB6E8" VerticalAlignment="Center" />
+                                                        <TextBlock x:Name="HeroPinText" Text="0000" FontSize="13.5" FontWeight="Bold" FontFamily="Consolas" CharacterSpacing="120" Foreground="#38BDF8" VerticalAlignment="Center" />
+                                                    </StackPanel>
+                                                </Border>
+                                                <Button Content="New PIN" Click="RegeneratePin_Click" Background="#1D3678" Foreground="White" BorderBrush="#3B5EC2" BorderThickness="1" CornerRadius="10" Padding="10,4" FontSize="11.5" FontWeight="SemiBold" />
+                                            </StackPanel>
+                                        </StackPanel>
+                                    </Grid>
+                                </Border>
+
+                                <!-- Main 2-Column Workspace Grid -->
+                                <Grid ColumnSpacing="18">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="1.65*" />
+                                        <ColumnDefinition Width="1*" MinWidth="290" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <!-- Left Column: Action Cards + Nearby Devices + Recent Transfers -->
+                                    <StackPanel Grid.Column="0" Spacing="18">
+
+                                        <!-- Row 1: Send Files + Receive Files Gradient Action Cards -->
+                                        <Grid ColumnSpacing="14">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+
+                                            <Button Grid.Column="0" Click="HomeSendCard_Click" Padding="0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" BorderThickness="0" CornerRadius="16" Background="Transparent">
+                                                <Border Background="{StaticResource XShareSendGradient}" CornerRadius="16" Padding="20,18">
+                                                    <Grid>
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="*" />
+                                                            <ColumnDefinition Width="Auto" />
+                                                        </Grid.ColumnDefinitions>
+                                                        <StackPanel Orientation="Horizontal" Spacing="14" VerticalAlignment="Center">
+                                                            <Border Width="42" Height="42" CornerRadius="12" Background="#28FFFFFF">
+                                                                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE724;" FontSize="19" Foreground="White" />
+                                                            </Border>
+                                                            <StackPanel VerticalAlignment="Center" Spacing="2">
+                                                                <TextBlock Text="Send Files" FontSize="17" FontWeight="Bold" Foreground="White" />
+                                                                <TextBlock Text="Share to nearby devices" FontSize="12" Foreground="#DBEAFE" />
+                                                            </StackPanel>
+                                                        </StackPanel>
+                                                        <Border Grid.Column="1" Width="32" Height="32" CornerRadius="16" Background="#33FFFFFF" VerticalAlignment="Center">
+                                                            <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE76C;" FontSize="12" Foreground="White" />
+                                                        </Border>
+                                                    </Grid>
+                                                </Border>
+                                            </Button>
+
+                                            <Button Grid.Column="1" Click="HomeReceiveCard_Click" Padding="0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" BorderThickness="0" CornerRadius="16" Background="Transparent">
+                                                <Border Background="{StaticResource XShareReceiveGradient}" CornerRadius="16" Padding="20,18">
+                                                    <Grid>
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="*" />
+                                                            <ColumnDefinition Width="Auto" />
+                                                        </Grid.ColumnDefinitions>
+                                                        <StackPanel Orientation="Horizontal" Spacing="14" VerticalAlignment="Center">
+                                                            <Border Width="42" Height="42" CornerRadius="12" Background="#28FFFFFF">
+                                                                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE896;" FontSize="19" Foreground="White" />
+                                                            </Border>
+                                                            <StackPanel VerticalAlignment="Center" Spacing="2">
+                                                                <TextBlock Text="Receive Files" FontSize="17" FontWeight="Bold" Foreground="White" />
+                                                                <TextBlock Text="Get files from others" FontSize="12" Foreground="#EDE9FE" />
+                                                            </StackPanel>
+                                                        </StackPanel>
+                                                        <Border Grid.Column="1" Width="32" Height="32" CornerRadius="16" Background="#33FFFFFF" VerticalAlignment="Center">
+                                                            <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE76C;" FontSize="12" Foreground="White" />
+                                                        </Border>
+                                                    </Grid>
+                                                </Border>
+                                            </Button>
+                                        </Grid>
+
+                                        <!-- Row 2: Nearby Devices -->
+                                        <StackPanel Spacing="10">
+                                            <Grid>
+                                                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                                    <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="15" Foreground="#38BDF8" />
+                                                    <TextBlock Text="Nearby Devices" FontSize="16" FontWeight="SemiBold" Foreground="White" />
+                                                    <Ellipse Width="7" Height="7" Fill="#22C55E" VerticalAlignment="Center" Margin="6,0,0,0" />
+                                                    <TextBlock x:Name="HomeDevicesCountText" Text="0 devices found" FontSize="12.5" Foreground="{StaticResource XShareMutedTextBrush}" VerticalAlignment="Center" />
+                                                </StackPanel>
+                                                <Button HorizontalAlignment="Right"
+                                                        Click="RefreshPeers_Click"
+                                                        Width="32"
+                                                        Height="32"
+                                                        Padding="0"
+                                                        CornerRadius="16"
+                                                        Background="#122146"
+                                                        BorderBrush="#22386E"
+                                                        BorderThickness="1"
+                                                        ToolTipService.ToolTip="Refresh nearby devices">
+                                                    <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE72C;" FontSize="13" Foreground="#38BDF8" />
+                                                </Button>
+                                            </Grid>
+
+                                            <!-- Dynamic 2-column responsive peer cards container -->
+                                            <Grid x:Name="HomePeersGrid" ColumnSpacing="14" RowSpacing="12" />
+
+                                            <Border x:Name="HomePeersEmptyCard"
+                                                    Background="{StaticResource XShareCardBrush}"
+                                                    BorderBrush="{StaticResource XShareCardBorderBrush}"
+                                                    BorderThickness="1"
+                                                    CornerRadius="14"
+                                                    Padding="16">
                                                 <Grid>
+                                                    <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                                        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE701;" FontSize="16" Foreground="#38BDF8" />
+                                                        <StackPanel>
+                                                            <TextBlock Text="Scanning for nearby XShare devices..." FontSize="13.5" FontWeight="SemiBold" Foreground="White" />
+                                                            <TextBlock Text="Open XShare on Android, iOS, macOS, or Windows (Wi-Fi LAN or Bluetooth BLE)" FontSize="12" Foreground="{StaticResource XShareMutedTextBrush}" />
+                                                        </StackPanel>
+                                                    </StackPanel>
+                                                    <Button Content="Connect by IP" HorizontalAlignment="Right" Style="{StaticResource DarkPillButtonStyle}" Click="NavDevices_Click" />
+                                                </Grid>
+                                            </Border>
+                                        </StackPanel>
+
+                                        <!-- Row 3: Recent Transfers Table -->
+                                        <Border Background="{StaticResource XShareCardBrush}"
+                                                BorderBrush="{StaticResource XShareCardBorderBrush}"
+                                                BorderThickness="1"
+                                                CornerRadius="16"
+                                                Padding="18">
+                                            <StackPanel Spacing="12">
+                                                <Grid>
+                                                    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                                        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE81C;" FontSize="14" Foreground="#38BDF8" />
+                                                        <TextBlock Text="Recent Transfers" FontSize="16" FontWeight="SemiBold" Foreground="White" />
+                                                    </StackPanel>
+                                                    <Button Content="See All &#x2192;"
+                                                            HorizontalAlignment="Right"
+                                                            Click="NavTransfers_Click"
+                                                            Background="Transparent"
+                                                            BorderThickness="0"
+                                                            Foreground="#38BDF8"
+                                                            FontSize="12.5"
+                                                            FontWeight="SemiBold"
+                                                            Padding="6,2" />
+                                                </Grid>
+
+                                                <!-- 5-column table headers -->
+                                                <Grid Padding="6,4" BorderBrush="#1A2C58" BorderThickness="0,0,0,1">
                                                     <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="2.1*" />
+                                                        <ColumnDefinition Width="1.2*" />
+                                                        <ColumnDefinition Width="0.8*" />
+                                                        <ColumnDefinition Width="1.1*" />
+                                                        <ColumnDefinition Width="1.0*" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock Grid.Column="0" Text="File" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource XShareMutedTextBrush}" />
+                                                    <TextBlock Grid.Column="1" Text="Device" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource XShareMutedTextBrush}" />
+                                                    <TextBlock Grid.Column="2" Text="Size" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource XShareMutedTextBrush}" />
+                                                    <TextBlock Grid.Column="3" Text="Status" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource XShareMutedTextBrush}" />
+                                                    <TextBlock Grid.Column="4" Text="Time" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource XShareMutedTextBrush}" HorizontalAlignment="Right" />
+                                                </Grid>
+
+                                                <ItemsControl x:Name="HomeRecentTransfersList">
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <Grid Padding="6,9" BorderBrush="#142347" BorderThickness="0,0,0,1">
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="2.1*" />
+                                                                    <ColumnDefinition Width="1.2*" />
+                                                                    <ColumnDefinition Width="0.8*" />
+                                                                    <ColumnDefinition Width="1.1*" />
+                                                                    <ColumnDefinition Width="1.0*" />
+                                                                </Grid.ColumnDefinitions>
+
+                                                                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
+                                                                    <Border Width="26" Height="26" CornerRadius="7" Background="{Binding BadgeColor}">
+                                                                        <TextBlock Text="{Binding BadgeLabel}" FontSize="9.5" FontWeight="Bold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                                    </Border>
+                                                                    <TextBlock Text="{Binding FileName}" FontSize="13" FontWeight="Medium" Foreground="White" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                                </StackPanel>
+
+                                                                <TextBlock Grid.Column="1" Text="{Binding PeerName}" FontSize="12.5" Foreground="#C7D7F5" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                                                                <TextBlock Grid.Column="2" Text="{Binding SizeText}" FontSize="12.5" Foreground="#B5C7E8" VerticalAlignment="Center" />
+
+                                                                <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                                                    <Ellipse Width="14" Height="14" Fill="{Binding StatusDotColor}" />
+                                                                    <TextBlock Text="{Binding StatusText}" FontSize="12.5" Foreground="#E2ECFF" VerticalAlignment="Center" />
+                                                                </StackPanel>
+
+                                                                <TextBlock Grid.Column="4" Text="{Binding TimeText}" FontSize="12" Foreground="{StaticResource XShareMutedTextBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                                            </Grid>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+
+                                                <TextBlock x:Name="HomeRecentEmptyText"
+                                                           Text="No transfers recorded yet. Connect a device and share files to populate this table."
+                                                           FontSize="12.5"
+                                                           Foreground="{StaticResource XShareMutedTextBrush}"
+                                                           HorizontalAlignment="Center"
+                                                           Padding="0,12" />
+                                            </StackPanel>
+                                        </Border>
+                                    </StackPanel>
+
+                                    <!-- Right Column: Transfer Activity Panel -->
+                                    <Border Grid.Column="1"
+                                            Background="{StaticResource XShareCardBrush}"
+                                            BorderBrush="{StaticResource XShareCardBorderBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="16"
+                                            Padding="18"
+                                            VerticalAlignment="Stretch">
+                                        <StackPanel Spacing="14">
+                                            <Grid>
+                                                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                                    <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE9D9;" FontSize="15" Foreground="#38BDF8" />
+                                                    <TextBlock Text="Transfer Activity" FontSize="16" FontWeight="SemiBold" Foreground="White" />
+                                                </StackPanel>
+                                                <Button Content="See All &#x2192;"
+                                                        HorizontalAlignment="Right"
+                                                        Click="NavTransfers_Click"
+                                                        Background="Transparent"
+                                                        BorderThickness="0"
+                                                        Foreground="#38BDF8"
+                                                        FontSize="12.5"
+                                                        FontWeight="SemiBold"
+                                                        Padding="6,2" />
+                                            </Grid>
+
+                                            <!-- Live Master Progress Row inside Transfer Activity -->
+                                            <Border x:Name="HomeActivityLiveCard"
+                                                    Background="#101E44"
+                                                    BorderBrush="#223B78"
+                                                    BorderThickness="1"
+                                                    CornerRadius="12"
+                                                    Padding="12">
+                                                <Grid ColumnSpacing="10">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="Auto" />
                                                         <ColumnDefinition Width="*" />
                                                         <ColumnDefinition Width="Auto" />
                                                     </Grid.ColumnDefinitions>
-                                                    <StackPanel Grid.Column="0" Spacing="3" VerticalAlignment="Center">
-                                                        <TextBlock Text="{Binding Title}" FontSize="15" FontWeight="SemiBold" Foreground="#F8FAFC" />
-                                                        <TextBlock Text="{Binding Subtitle}" FontSize="12" Foreground="#94A3B8" />
+
+                                                    <Border Grid.Column="0" Width="40" Height="40" CornerRadius="10" Background="{StaticResource XShareSendGradient}">
+                                                        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE898;" FontSize="16" Foreground="White" />
+                                                    </Border>
+
+                                                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="3">
+                                                        <TextBlock x:Name="HomeMasterFileText" Text="No active transfer" FontSize="13.5" FontWeight="SemiBold" Foreground="White" TextTrimming="CharacterEllipsis" />
+                                                        <TextBlock x:Name="HomeMasterStateText" Text="Idle • Ready for instant sharing" FontSize="11.5" Foreground="{StaticResource XShareMutedTextBrush}" TextTrimming="CharacterEllipsis" />
+                                                        <Grid ColumnSpacing="8" Margin="0,3,0,0">
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="*" />
+                                                                <ColumnDefinition Width="Auto" />
+                                                            </Grid.ColumnDefinitions>
+                                                            <ProgressBar x:Name="HomeMasterProgressBar" Grid.Column="0" Minimum="0" Maximum="100" Value="0" Height="6" Foreground="#1EA7FF" VerticalAlignment="Center" />
+                                                            <TextBlock x:Name="HomeMasterPctText" Grid.Column="1" Text="0%" FontSize="11.5" FontWeight="SemiBold" Foreground="#7DD3FC" VerticalAlignment="Center" />
+                                                        </Grid>
                                                     </StackPanel>
-                                                    <Button Grid.Column="1"
-                                                            Content="{Binding ActionLabel}"
-                                                            Tag="{Binding DeviceIdHex}"
-                                                            Click="PeerRowAction_Click"
-                                                            Padding="16,8"
-                                                            CornerRadius="10"
-                                                            Background="{Binding ActionBrush}"
-                                                            Foreground="White"
-                                                            VerticalAlignment="Center" />
+
+                                                    <Button x:Name="HomeStopTransferBtn"
+                                                            Grid.Column="2"
+                                                            Click="CancelTransfer_Click"
+                                                            Width="30"
+                                                            Height="30"
+                                                            Padding="0"
+                                                            CornerRadius="15"
+                                                            Background="#1B2B54"
+                                                            BorderBrush="#314987"
+                                                            BorderThickness="1"
+                                                            IsEnabled="False"
+                                                            ToolTipService.ToolTip="Stop transfer">
+                                                        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE71A;" FontSize="10" Foreground="#CBD8F6" />
+                                                    </Button>
                                                 </Grid>
                                             </Border>
-                                        </DataTemplate>
-                                    </ListView.ItemTemplate>
-                                </ListView>
-                            </StackPanel>
-                        </Border>
 
-                        <!-- Manual IP Direct Connect -->
-                        <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="18">
-                            <StackPanel Spacing="10">
-                                <TextBlock Text="Connect Directly by IP (Optional Fallback)" FontSize="15" FontWeight="SemiBold" />
-                                <StackPanel Orientation="Horizontal" Spacing="10">
-                                    <TextBox x:Name="PeerIpTextBox" Width="280" PlaceholderText="Enter peer IP (e.g. 192.168.1.25)" />
-                                    <Button Content="Connect by IP" Padding="14,8" CornerRadius="10" Click="ConnectByIp_Click" />
-                                </StackPanel>
-                                <TextBlock x:Name="DiscoveryActionFeedback" Text="" Foreground="#38BDF8" TextWrapping="Wrap" />
-                            </StackPanel>
-                        </Border>
-                    </StackPanel>
+                                            <Border Height="1" Background="#1A2B56" />
 
-                    <!-- STEP 2: CONNECTED SHARE WORKSPACE (SEND + RECEIVE + LIVE PROGRESS) -->
-                    <StackPanel x:Name="ShareView" Spacing="18" Visibility="Collapsed">
-                        <!-- Prompt when not connected yet -->
-                        <Border x:Name="ShareNotConnectedCard" Background="#1E2438" BorderBrush="#F59E0B" BorderThickness="1" CornerRadius="16" Padding="20">
-                            <StackPanel Spacing="10">
-                                <TextBlock Text="No Device Connected Yet" FontSize="18" FontWeight="Bold" Foreground="#FCD34D" />
-                                <TextBlock Text="Step 1 requires connecting to one target device in Nearby Devices so transfers run over a dedicated static connection." Foreground="#E2E8F0" TextWrapping="Wrap" />
-                                <Button Content="← Step 1: Go to Connect Device" Padding="16,10" CornerRadius="10" Background="#3B82F6" Foreground="White" Click="NavConnect_Click" />
-                            </StackPanel>
-                        </Border>
+                                            <!-- Completed Activity Items -->
+                                            <ItemsControl x:Name="HomeActivityCompletedList">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Grid Padding="2,8" ColumnSpacing="12">
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="Auto" />
+                                                                <ColumnDefinition Width="*" />
+                                                                <ColumnDefinition Width="Auto" />
+                                                            </Grid.ColumnDefinitions>
+                                                            <Border Grid.Column="0" Width="40" Height="40" CornerRadius="10" Background="{Binding BadgeColor}">
+                                                                <TextBlock Text="{Binding BadgeLabel}" FontSize="11" FontWeight="Bold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                            </Border>
+                                                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                                                                <TextBlock Text="{Binding FileName}" FontSize="13.5" FontWeight="SemiBold" Foreground="White" TextTrimming="CharacterEllipsis" />
+                                                                <TextBlock Text="{Binding ActivitySubText}" FontSize="11.5" Foreground="{StaticResource XShareMutedTextBrush}" TextTrimming="CharacterEllipsis" />
+                                                            </StackPanel>
+                                                            <Border Grid.Column="2" Width="22" Height="22" CornerRadius="11" Background="{Binding StatusDotColor}" VerticalAlignment="Center">
+                                                                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE73E;" FontSize="11" Foreground="White" />
+                                                            </Border>
+                                                        </Grid>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
 
-                        <!-- Connected Send Panel -->
-                        <Border x:Name="ShareSendCard" Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="20" BorderBrush="#3B82F6" BorderThickness="1" Visibility="Collapsed">
-                            <StackPanel Spacing="12">
-                                <TextBlock x:Name="SendTargetTitle" Text="Send Files to Connected Device" FontSize="18" FontWeight="SemiBold" />
-                                <StackPanel Orientation="Horizontal" Spacing="10">
-                                    <Button Content="Pick Files" Click="PickFiles_Click" Padding="14,8" CornerRadius="10" />
-                                    <Button Content="Pick Folder" Click="PickFolder_Click" Padding="14,8" CornerRadius="10" />
-                                    <Button Content="Clear Queue" Click="ClearStaged_Click" Padding="14,8" CornerRadius="10" />
-                                </StackPanel>
-                                <TextBlock x:Name="StagedSummary" Text="Pick files/folders or drag and drop anywhere on this window." Foreground="#38BDF8" />
-                                <ListView x:Name="StagedFilesList" MaxHeight="160" />
-                                <Button x:Name="SendToConnectedBtn" Content="Send Files Now" Padding="20,12" CornerRadius="12" Background="{StaticResource XShareAccentGradient}" Foreground="White" Click="SendToConnected_Click" IsEnabled="False" />
-                            </StackPanel>
-                        </Border>
-
-                        <!-- Incoming Receive Offer -->
-                        <Border x:Name="PendingOfferCard" Background="#1C2338" CornerRadius="16" Padding="20" BorderBrush="#8B5CF6" BorderThickness="2" Visibility="Collapsed">
-                            <StackPanel Spacing="12">
-                                <TextBlock Text="Incoming Transfer Request" FontSize="20" FontWeight="Bold" Foreground="#F8FAFC" />
-                                <TextBlock x:Name="PendingOfferSenderText" Text="From: Unknown" FontSize="15" Foreground="#38BDF8" />
-                                <TextBlock x:Name="PendingOfferDetailsText" Text="" Foreground="#CBD5E1" TextWrapping="Wrap" />
-                                <StackPanel Orientation="Horizontal" Spacing="12">
-                                    <Button Content="Accept &amp; Save" Background="#10B981" Foreground="White" Padding="18,10" CornerRadius="10" Click="AcceptPendingOffer_Click" />
-                                    <Button Content="Reject" Background="#EF4444" Foreground="White" Padding="18,10" CornerRadius="10" Click="RejectPendingOffer_Click" />
-                                </StackPanel>
-                            </StackPanel>
-                        </Border>
-
-                        <!-- Master Progress & Controls -->
-                        <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="20">
-                            <StackPanel Spacing="12">
-                                <Grid>
-                                    <TextBlock x:Name="MasterProgressHeader" Text="Master Transfer Progress" FontSize="17" FontWeight="SemiBold" />
-                                    <TextBlock x:Name="ReceiveFolderSummary" Text="Saves to: Downloads\XShare" HorizontalAlignment="Right" FontSize="12" Foreground="#94A3B8" />
+                                            <TextBlock x:Name="HomeActivityEmptyText"
+                                                       Text="Completed items and SHA-256 verification status will appear here."
+                                                       FontSize="12"
+                                                       Foreground="{StaticResource XShareMutedTextBrush}"
+                                                       TextWrapping="Wrap"
+                                                       Padding="4,6" />
+                                        </StackPanel>
+                                    </Border>
                                 </Grid>
-                                <ProgressBar x:Name="TransferProgressBar" Minimum="0" Maximum="100" Value="0" Height="12" />
-                                <TextBlock x:Name="TransferStatusText" Text="Ready for transfer" Foreground="#38BDF8" FontSize="14" TextWrapping="Wrap" />
-                                <TextBlock x:Name="TransferSpeedEtaText" Text="Speed: -- • ETA: --" Foreground="#94A3B8" />
-                                <ListView x:Name="MasterItemsList" MaxHeight="130" SelectionMode="None" />
-                                <StackPanel Orientation="Horizontal" Spacing="10">
-                                    <Button x:Name="PauseTransferBtn" Content="Pause" Click="PauseTransfer_Click" IsEnabled="False" />
-                                    <Button x:Name="ResumeTransferBtn" Content="Resume" Click="ResumeTransfer_Click" IsEnabled="False" />
-                                    <Button x:Name="CancelTransferBtn" Content="Cancel" Click="CancelTransfer_Click" IsEnabled="False" />
-                                </StackPanel>
                             </StackPanel>
-                        </Border>
-                    </StackPanel>
 
-                    <!-- HISTORY -->
-                    <StackPanel x:Name="HistoryView" Spacing="18" Visibility="Collapsed">
-                        <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="20">
-                            <StackPanel Spacing="12">
-                                <Grid>
-                                    <TextBlock Text="Completed &amp; Past Transfers" FontSize="18" FontWeight="SemiBold" />
-                                    <Button Content="Open Downloads Folder" HorizontalAlignment="Right" Click="OpenDownloads_Click" />
+                            <!-- ==================== 2. SEND FILES VIEW ==================== -->
+                            <StackPanel x:Name="SendFilesView" Visibility="Collapsed" Spacing="16">
+                                <Border Background="{StaticResource XShareCardBrush}" BorderBrush="{StaticResource XShareCardBorderBrush}" BorderThickness="1" CornerRadius="16" Padding="18">
+                                    <Grid>
+                                        <StackPanel Spacing="3">
+                                            <TextBlock x:Name="SendPeerBannerTitle" Text="Not connected to a device yet" FontSize="16" FontWeight="Bold" Foreground="White" />
+                                            <TextBlock x:Name="SendPeerBannerSub" Text="Connect to a nearby device first (Home or Devices) using its 4-digit Pair PIN." FontSize="12.5" Foreground="{StaticResource XShareMutedTextBrush}" />
+                                        </StackPanel>
+                                        <Button x:Name="SendGoDevicesBtn" Content="Choose Device" HorizontalAlignment="Right" Style="{StaticResource DarkPillButtonStyle}" Click="NavDevices_Click" />
+                                    </Grid>
+                                </Border>
+
+                                <!-- Dropzone Card -->
+                                <Border x:Name="DropZone"
+                                        AllowDrop="True"
+                                        DragOver="DropZone_DragOver"
+                                        Drop="DropZone_Drop"
+                                        Background="#0B193D"
+                                        BorderBrush="#2E54B3"
+                                        BorderThickness="2"
+                                        CornerRadius="16"
+                                        Padding="28">
+                                    <StackPanel HorizontalAlignment="Center" Spacing="12">
+                                        <Border Width="52" Height="52" CornerRadius="26" Background="#162F6A" HorizontalAlignment="Center">
+                                            <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE898;" FontSize="22" Foreground="#38BDF8" />
+                                        </Border>
+                                        <TextBlock Text="Drag &amp; Drop Files or Folders Here" FontSize="17" FontWeight="SemiBold" Foreground="White" HorizontalAlignment="Center" />
+                                        <TextBlock Text="Zero-copy streaming over QUIC, TCP+TLS, or offline Bluetooth BLE GATT" FontSize="12.5" Foreground="{StaticResource XShareMutedTextBrush}" HorizontalAlignment="Center" />
+                                        <StackPanel Orientation="Horizontal" Spacing="10" HorizontalAlignment="Center" Margin="0,4,0,0">
+                                            <Button Content="Pick Files" Click="PickFiles_Click" Style="{StaticResource DarkPillButtonStyle}" />
+                                            <Button Content="Pick Folder" Click="PickFolder_Click" Style="{StaticResource DarkPillButtonStyle}" />
+                                            <Button Content="Clear Queue" Click="ClearStaged_Click" Style="{StaticResource DarkPillButtonStyle}" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Staged Files + Send CTA -->
+                                <Border Background="{StaticResource XShareCardBrush}" BorderBrush="{StaticResource XShareCardBorderBrush}" BorderThickness="1" CornerRadius="16" Padding="18">
+                                    <StackPanel Spacing="12">
+                                        <Grid>
+                                            <TextBlock x:Name="StagedCountText" Text="Staged Queue (0 items)" FontSize="15" FontWeight="SemiBold" Foreground="White" VerticalAlignment="Center" />
+                                            <Button x:Name="SendNowBtn"
+                                                    Content="Send to Connected Device"
+                                                    HorizontalAlignment="Right"
+                                                    Click="SendSelected_Click"
+                                                    IsEnabled="False"
+                                                    Background="{StaticResource XShareSendGradient}"
+                                                    Foreground="White"
+                                                    BorderThickness="0"
+                                                    CornerRadius="12"
+                                                    Padding="20,9"
+                                                    FontWeight="Bold" />
+                                        </Grid>
+
+                                        <ListView x:Name="StagedList" MaxHeight="240" SelectionMode="None" />
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+
+                            <!-- ==================== 3. RECEIVE FILES VIEW ==================== -->
+                            <StackPanel x:Name="ReceiveFilesView" Visibility="Collapsed" Spacing="16">
+                                <Border Background="{StaticResource XShareHeroGradient}" BorderBrush="#2D4FA3" BorderThickness="1" CornerRadius="18" Padding="24">
+                                    <Grid ColumnSpacing="20">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Spacing="8" VerticalAlignment="Center">
+                                            <TextBlock Text="Ready to Receive Files" FontSize="20" FontWeight="Bold" Foreground="White" />
+                                            <TextBlock Text="Share this 4-digit Pair PIN with the sender so they can verify and connect securely — over Wi-Fi LAN or offline Bluetooth BLE." FontSize="13" Foreground="#BFD5FA" TextWrapping="Wrap" />
+                                            <StackPanel Orientation="Horizontal" Spacing="12" Margin="0,6,0,0">
+                                                <ToggleSwitch x:Name="ReceiveDiscoverableToggle" Header="Visible to Nearby Devices" IsOn="True" Toggled="Discoverable_Toggled" />
+                                                <Button Content="Open Downloads Folder" Click="OpenDownloads_Click" Style="{StaticResource DarkPillButtonStyle}" VerticalAlignment="Bottom" />
+                                            </StackPanel>
+                                        </StackPanel>
+
+                                        <Border Grid.Column="1" Background="#071230" BorderBrush="#3B82F6" BorderThickness="1.5" CornerRadius="16" Padding="24,18" MinWidth="220">
+                                            <StackPanel HorizontalAlignment="Center" Spacing="8">
+                                                <TextBlock Text="4-DIGIT PAIR PIN" FontSize="11" FontWeight="Bold" CharacterSpacing="120" Foreground="#7DD3FC" HorizontalAlignment="Center" />
+                                                <TextBlock x:Name="ReceiveLargePinText" Text="0000" FontSize="42" FontWeight="Bold" FontFamily="Consolas" CharacterSpacing="160" Foreground="#38BDF8" HorizontalAlignment="Center" />
+                                                <Button Content="Generate New PIN" Click="RegeneratePin_Click" Style="{StaticResource DarkPillButtonStyle}" HorizontalAlignment="Center" />
+                                            </StackPanel>
+                                        </Border>
+                                    </Grid>
+                                </Border>
+
+                                <Border Background="{StaticResource XShareCardBrush}" BorderBrush="{StaticResource XShareCardBorderBrush}" BorderThickness="1" CornerRadius="16" Padding="18">
+                                    <StackPanel Spacing="10">
+                                        <TextBlock Text="Incoming Endpoints &amp; Wireless Radio" FontSize="15" FontWeight="SemiBold" Foreground="White" />
+                                        <TextBlock x:Name="ReceiveNetworkInfoText" Text="Listening..." FontSize="13" Foreground="#B5C7E8" TextWrapping="Wrap" />
+                                        <TextBlock x:Name="ReceiveBleStatusText" Text="BLE GATT: Initializing..." FontSize="13" Foreground="#38BDF8" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+
+                            <!-- ==================== 4. TRANSFERS VIEW ==================== -->
+                            <StackPanel x:Name="TransfersView" Visibility="Collapsed" Spacing="16">
+                                <!-- Unified Master Progress Card -->
+                                <Border Background="{StaticResource XShareCardBrush}" BorderBrush="{StaticResource XShareCardBorderBrush}" BorderThickness="1" CornerRadius="16" Padding="20">
+                                    <StackPanel Spacing="12">
+                                        <Grid>
+                                            <StackPanel Spacing="2">
+                                                <TextBlock Text="Master Transfer Progress" FontSize="17" FontWeight="Bold" Foreground="White" />
+                                                <TextBlock x:Name="MasterTitleText" Text="No active transfers" FontSize="13.5" Foreground="#C7D7F5" />
+                                            </StackPanel>
+                                            <TextBlock x:Name="MasterPctText" Text="0%" FontSize="22" FontWeight="Bold" Foreground="#38BDF8" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                        </Grid>
+
+                                        <ProgressBar x:Name="MasterProgressBar" Minimum="0" Maximum="100" Value="0" Height="10" Foreground="#1EA7FF" />
+                                        <TextBlock x:Name="MasterDetailText" Text="Transfer reaches 100% only after SHA-256 checksum verification completes on the receiver." FontSize="12" Foreground="{StaticResource XShareMutedTextBrush}" />
+
+                                        <StackPanel Orientation="Horizontal" Spacing="10">
+                                            <Button x:Name="BtnPauseResume" Content="Pause" IsEnabled="False" Click="PauseResume_Click" Style="{StaticResource DarkPillButtonStyle}" />
+                                            <Button x:Name="BtnCancelTransfer" Content="Cancel" IsEnabled="False" Click="CancelTransfer_Click" Style="{StaticResource DarkPillButtonStyle}" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Full Transfer History -->
+                                <Border Background="{StaticResource XShareCardBrush}" BorderBrush="{StaticResource XShareCardBorderBrush}" BorderThickness="1" CornerRadius="16" Padding="18">
+                                    <StackPanel Spacing="10">
+                                        <Grid>
+                                            <TextBlock Text="All Transfer History" FontSize="16" FontWeight="SemiBold" Foreground="White" />
+                                            <Button Content="Clear History" HorizontalAlignment="Right" Click="ClearHistory_Click" Style="{StaticResource DarkPillButtonStyle}" />
+                                        </Grid>
+                                        <ListView x:Name="HistoryList" SelectionMode="None" />
+                                        <TextBlock x:Name="FullHistoryEmptyText" Text="No completed transfers yet." FontSize="12.5" Foreground="{StaticResource XShareMutedTextBrush}" Padding="0,8" />
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+
+                            <!-- ==================== 5. DEVICES VIEW ==================== -->
+                            <StackPanel x:Name="DevicesView" Visibility="Collapsed" Spacing="16">
+                                <!-- Static Active Peer Banner -->
+                                <Border x:Name="DevicesActiveConnCard" Background="{StaticResource XShareCardBrush}" BorderBrush="{StaticResource XShareCardBorderBrush}" BorderThickness="1" CornerRadius="16" Padding="18">
+                                    <Grid>
+                                        <StackPanel Spacing="4">
+                                            <TextBlock x:Name="DevicesConnTitle" Text="Not Connected" FontSize="16" FontWeight="Bold" Foreground="White" />
+                                            <TextBlock x:Name="DevicesConnSub" Text="Select any nearby peer below and enter its 4-digit Pair PIN to form a single encrypted session." FontSize="12.5" Foreground="{StaticResource XShareMutedTextBrush}" TextWrapping="Wrap" />
+                                            <TextBlock x:Name="DevicesSasText" Text="" FontSize="13" FontWeight="SemiBold" Foreground="#22C55E" Visibility="Collapsed" />
+                                        </StackPanel>
+                                        <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                            <Button x:Name="DevicesSendShortcutBtn" Content="Send Files" Click="NavSend_Click" Background="{StaticResource XShareSendGradient}" Foreground="White" BorderThickness="0" CornerRadius="14" Padding="14,7" FontWeight="SemiBold" Visibility="Collapsed" />
+                                            <Button x:Name="DevicesTrustBtn" Content="Trust Peer" Click="TrustConnectedPeer_Click" Style="{StaticResource DarkPillButtonStyle}" Visibility="Collapsed" />
+                                            <Button x:Name="DevicesDisconnectBtn" Content="Disconnect" Click="DisconnectPeer_Click" Style="{StaticResource DarkPillButtonStyle}" Visibility="Collapsed" />
+                                        </StackPanel>
+                                    </Grid>
+                                </Border>
+
+                                <!-- Full Nearby Devices List -->
+                                <Border Background="{StaticResource XShareCardBrush}" BorderBrush="{StaticResource XShareCardBorderBrush}" BorderThickness="1" CornerRadius="16" Padding="18">
+                                    <StackPanel Spacing="12">
+                                        <Grid>
+                                            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                                <TextBlock Text="Discovered Devices (LAN + Bluetooth BLE Offline)" FontSize="16" FontWeight="SemiBold" Foreground="White" />
+                                            </StackPanel>
+                                            <Button Content="Refresh" HorizontalAlignment="Right" Click="RefreshPeers_Click" Style="{StaticResource DarkPillButtonStyle}" />
+                                        </Grid>
+
+                                        <ItemsControl x:Name="DevicesFullList">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <Border Background="#0E1B3E" BorderBrush="{Binding CardBorderBrush}" BorderThickness="1" CornerRadius="12" Padding="14" Margin="0,0,0,8">
+                                                        <Grid>
+                                                            <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                                                                <Border Width="40" Height="40" CornerRadius="10" Background="#152B61">
+                                                                    <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="{Binding DeviceIconGlyph}" FontSize="18" Foreground="#38BDF8" />
+                                                                </Border>
+                                                                <StackPanel Spacing="2" VerticalAlignment="Center">
+                                                                    <TextBlock Text="{Binding Title}" FontSize="14.5" FontWeight="SemiBold" Foreground="White" />
+                                                                    <TextBlock Text="{Binding Subtitle}" FontSize="12" Foreground="{StaticResource XShareMutedTextBrush}" />
+                                                                </StackPanel>
+                                                            </StackPanel>
+                                                            <Button Content="{Binding ActionLabel}"
+                                                                    Tag="{Binding DeviceIdHex}"
+                                                                    Click="PeerActionBtn_Click"
+                                                                    HorizontalAlignment="Right"
+                                                                    VerticalAlignment="Center"
+                                                                    Style="{StaticResource DarkPillButtonStyle}" />
+                                                        </Grid>
+                                                    </Border>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+
+                                        <TextBlock x:Name="DevicesEmptyText" Text="No nearby peers discovered yet." FontSize="12.5" Foreground="{StaticResource XShareMutedTextBrush}" />
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Direct Pair by IP + Wi-Fi Direct Hotspot -->
+                                <Grid ColumnSpacing="14">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="1.2*" />
+                                        <ColumnDefinition Width="1*" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <Border Grid.Column="0" Background="{StaticResource XShareCardBrush}" BorderBrush="{StaticResource XShareCardBorderBrush}" BorderThickness="1" CornerRadius="16" Padding="18">
+                                        <StackPanel Spacing="10">
+                                            <TextBlock Text="Connect Manually by IP" FontSize="15" FontWeight="SemiBold" Foreground="White" />
+                                            <Grid ColumnSpacing="8">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="90" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBox x:Name="ManualIpBox" Grid.Column="0" PlaceholderText="Peer IP (e.g. 192.168.1.42)" />
+                                                <TextBox x:Name="ManualPortBox" Grid.Column="1" Text="48555" PlaceholderText="Port" />
+                                                <Button Grid.Column="2" Content="Pair &amp; Connect" Click="ManualConnect_Click" Style="{StaticResource DarkPillButtonStyle}" />
+                                            </Grid>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <Border Grid.Column="1" Background="{StaticResource XShareCardBrush}" BorderBrush="{StaticResource XShareCardBorderBrush}" BorderThickness="1" CornerRadius="16" Padding="18">
+                                        <StackPanel Spacing="8">
+                                            <TextBlock Text="Wi-Fi Direct / Offline Radio" FontSize="15" FontWeight="SemiBold" Foreground="White" />
+                                            <TextBlock x:Name="DevicesRadioStatusText" Text="Starting BLE &amp; Wi-Fi Direct adapters..." FontSize="12" Foreground="{StaticResource XShareMutedTextBrush}" TextWrapping="Wrap" />
+                                            <Button Content="Start Wi-Fi Direct Hotspot" Click="StartHotspot_Click" Style="{StaticResource DarkPillButtonStyle}" />
+                                        </StackPanel>
+                                    </Border>
                                 </Grid>
-                                <ListView x:Name="HistoryListView" MaxHeight="420" />
                             </StackPanel>
-                        </Border>
-                    </StackPanel>
 
-                    <!-- SETTINGS -->
-                    <StackPanel x:Name="SettingsView" Spacing="18" Visibility="Collapsed">
-                        <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="20">
-                            <StackPanel Spacing="14">
-                                <TextBlock Text="Device Identity &amp; Visibility" FontSize="18" FontWeight="SemiBold" />
-                                <StackPanel Orientation="Horizontal" Spacing="10">
-                                    <TextBox x:Name="DeviceNameTextBox" Width="280" Header="Device Name" />
-                                    <Button Content="Save Name" VerticalAlignment="Bottom" Click="SaveDeviceName_Click" />
-                                </StackPanel>
-                                <ToggleSwitch x:Name="DiscoverableToggle" Header="Visible / Discoverable to Nearby Devices" IsOn="True" Toggled="Discoverable_Toggled" />
-                            </StackPanel>
-                        </Border>
+                            <!-- ==================== 6. FILES VIEW (DOWNLOADS BROWSER) ==================== -->
+                            <StackPanel x:Name="FilesView" Visibility="Collapsed" Spacing="16">
+                                <Border Background="{StaticResource XShareCardBrush}" BorderBrush="{StaticResource XShareCardBorderBrush}" BorderThickness="1" CornerRadius="16" Padding="18">
+                                    <Grid>
+                                        <StackPanel Spacing="3">
+                                            <TextBlock Text="Received &amp; Shared Files" FontSize="17" FontWeight="Bold" Foreground="White" />
+                                            <TextBlock x:Name="FilesFolderPathText" Text="" FontSize="12.5" Foreground="{StaticResource XShareMutedTextBrush}" />
+                                        </StackPanel>
+                                        <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                            <Button Content="Refresh" Click="RefreshLocalFiles_Click" Style="{StaticResource DarkPillButtonStyle}" />
+                                            <Button Content="Open Folder" Click="OpenDownloads_Click" Style="{StaticResource DarkPillButtonStyle}" />
+                                        </StackPanel>
+                                    </Grid>
+                                </Border>
 
-                        <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="20">
-                            <StackPanel Spacing="14">
-                                <TextBlock Text="Security, Transport &amp; Offline Hotspot" FontSize="18" FontWeight="SemiBold" />
-                                <ToggleSwitch x:Name="AutoAcceptToggle" Header="Auto-accept files from trusted devices (off by default)" IsOn="False" Toggled="AutoAccept_Toggled" />
-                                <ToggleSwitch x:Name="PreferQuicToggle" Header="Prefer QUIC UDP (:48555) over TCP+TLS 1.3 (:48556)" IsOn="True" Toggled="PreferQuic_Toggled" />
-                                <StackPanel Spacing="6">
-                                    <TextBlock Text="Download Folder" FontWeight="SemiBold" />
-                                    <TextBlock x:Name="DownloadFolderText" Text="Downloads\XShare" Foreground="#38BDF8" TextWrapping="Wrap" />
-                                    <Button Content="Change Download Location" Click="ChangeDownloadFolder_Click" />
-                                </StackPanel>
-                                <StackPanel Spacing="6">
-                                    <Button Content="Start Wi-Fi Direct Hotspot (Offline Mode)" Click="StartWifiDirect_Click" />
-                                    <TextBlock x:Name="WifiDirectCredsText" Text="" Foreground="#38BDF8" Visibility="Collapsed" TextWrapping="Wrap" />
-                                </StackPanel>
-                            </StackPanel>
-                        </Border>
+                                <Border Background="{StaticResource XShareCardBrush}" BorderBrush="{StaticResource XShareCardBorderBrush}" BorderThickness="1" CornerRadius="16" Padding="18">
+                                    <StackPanel Spacing="10">
+                                        <ItemsControl x:Name="LocalFilesList">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <Grid Padding="6,10" BorderBrush="#15244A" BorderThickness="0,0,0,1" ColumnSpacing="12">
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="Auto" />
+                                                            <ColumnDefinition Width="*" />
+                                                            <ColumnDefinition Width="Auto" />
+                                                        </Grid.ColumnDefinitions>
+                                                        <Border Grid.Column="0" Width="40" Height="40" CornerRadius="10" Background="{Binding BadgeColor}">
+                                                            <TextBlock Text="{Binding BadgeLabel}" FontSize="10.5" FontWeight="Bold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                        </Border>
+                                                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                                                            <TextBlock Text="{Binding FileName}" FontSize="14" FontWeight="SemiBold" Foreground="White" TextTrimming="CharacterEllipsis" />
+                                                            <TextBlock Text="{Binding SubLabel}" FontSize="12" Foreground="{StaticResource XShareMutedTextBrush}" />
+                                                        </StackPanel>
+                                                        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                                            <Button Content="Share" Tag="{Binding FullPath}" Click="QuickShareLocalFile_Click" Style="{StaticResource DarkPillButtonStyle}" />
+                                                        </StackPanel>
+                                                    </Grid>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
 
-                        <Border Background="{StaticResource XShareCardBrush}" CornerRadius="16" Padding="20">
-                            <StackPanel Spacing="10">
-                                <TextBlock Text="Trusted Devices" FontSize="18" FontWeight="SemiBold" />
-                                <ListView x:Name="TrustedDevicesList" MaxHeight="160" />
-                                <Button Content="Remove Selected Trusted Device" Click="RemoveTrusted_Click" />
+                                        <TextBlock x:Name="LocalFilesEmptyText"
+                                                   Text="No files inside XShare Downloads yet. Received files will appear right here."
+                                                   FontSize="12.5"
+                                                   Foreground="{StaticResource XShareMutedTextBrush}"
+                                                   Padding="0,12" />
+                                    </StackPanel>
+                                </Border>
                             </StackPanel>
-                        </Border>
-                    </StackPanel>
+
+                            <!-- ==================== 7. SETTINGS VIEW ==================== -->
+                            <StackPanel x:Name="SettingsView" Visibility="Collapsed" Spacing="16">
+                                <Border Background="{StaticResource XShareCardBrush}" BorderBrush="{StaticResource XShareCardBorderBrush}" BorderThickness="1" CornerRadius="16" Padding="20">
+                                    <StackPanel Spacing="14">
+                                        <TextBlock Text="Identity &amp; Pairing" FontSize="17" FontWeight="Bold" Foreground="White" />
+
+                                        <Grid ColumnSpacing="10">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBox x:Name="DeviceNameBox" Header="Device Name (visible to peers)" />
+                                            <Button Grid.Column="1" Content="Save" VerticalAlignment="Bottom" Click="SaveDeviceName_Click" Style="{StaticResource DarkPillButtonStyle}" />
+                                        </Grid>
+
+                                        <Grid>
+                                            <StackPanel Spacing="2">
+                                                <TextBlock Text="4-Digit Pairing PIN" FontSize="14" FontWeight="SemiBold" Foreground="White" />
+                                                <TextBlock x:Name="SettingsPinValueText" Text="Current PIN: 0000" FontSize="13" Foreground="#38BDF8" />
+                                            </StackPanel>
+                                            <Button Content="Generate New PIN" HorizontalAlignment="Right" Click="RegeneratePin_Click" Style="{StaticResource DarkPillButtonStyle}" />
+                                        </Grid>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Background="{StaticResource XShareCardBrush}" BorderBrush="{StaticResource XShareCardBorderBrush}" BorderThickness="1" CornerRadius="16" Padding="20">
+                                    <StackPanel Spacing="12">
+                                        <TextBlock Text="Discovery &amp; Security" FontSize="17" FontWeight="Bold" Foreground="White" />
+                                        <ToggleSwitch x:Name="DiscoverableToggle" Header="Discoverable to Nearby Devices" IsOn="True" Toggled="Discoverable_Toggled" />
+                                        <ToggleSwitch x:Name="AutoAcceptToggle" Header="Auto-Accept Files from Trusted Devices" IsOn="False" Toggled="AutoAccept_Toggled" />
+                                        <ToggleSwitch x:Name="PreferQuicToggle" Header="Prefer QUIC over TCP+TLS" IsOn="True" Toggled="PreferQuic_Toggled" />
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Background="{StaticResource XShareCardBrush}" BorderBrush="{StaticResource XShareCardBorderBrush}" BorderThickness="1" CornerRadius="16" Padding="20">
+                                    <StackPanel Spacing="12">
+                                        <TextBlock Text="Storage &amp; Trusted Peers" FontSize="17" FontWeight="Bold" Foreground="White" />
+                                        <TextBlock x:Name="DownloadDirText" Text="" FontSize="12.5" Foreground="{StaticResource XShareMutedTextBrush}" TextWrapping="Wrap" />
+                                        <StackPanel Orientation="Horizontal" Spacing="10">
+                                            <Button Content="Change Download Folder" Click="PickDownloadFolder_Click" Style="{StaticResource DarkPillButtonStyle}" />
+                                            <Button Content="Clear Trusted Devices" Click="ClearTrusted_Click" Style="{StaticResource DarkPillButtonStyle}" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </Grid>
+                    </ScrollViewer>
                 </Grid>
-            </ScrollViewer>
+            </Border>
         </Grid>
     </Grid>
 </Window>
